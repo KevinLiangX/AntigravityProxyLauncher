@@ -52,27 +52,6 @@ struct PatchedAppHealthService {
             }
         }
 
-        // Gemini 走的不是 FakeIP + connect hook，而是「域名解析到 127.0.0.1 + 本地
-        // SNI 分流器」。分流器没装或没跑起来时，应用能启动但所有请求都会 code=14，
-        // 所以这里必须一起校验。
-        if FileSystemPaths.activeApp == .gemini {
-            switch SNIRedirectService().status() {
-            case .running:
-                // 分流器在跑，但 plist 里的上游还是旧端口（用户改过代理配置）：
-                // 这种情况下 Gemini 能启动却连不上网，必须提示重新修复。
-                if SNIRedirectService.plistUpstreamIsStale() {
-                    return .repairRequired("本地 SNI 分流器的上游代理与当前配置不一致，请重新修复。")
-                }
-                break
-            case .notInstalled:
-                return .repairRequired("本地 SNI 分流器未安装（Gemini 会卡在 code=14），请重新修复。")
-            case .installedNotRunning:
-                return .repairRequired("本地 SNI 分流器未运行，请重新修复或重启系统。")
-            case .portOccupied:
-                return .repairRequired("127.0.0.1:443 被其它程序占用，SNI 分流器无法启动。")
-            }
-        }
-
         return .ready
     }
 

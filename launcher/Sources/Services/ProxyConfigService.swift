@@ -57,8 +57,6 @@ struct ProxyConfigService {
                     oldFile = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Antigravity/proxy_config.json")
                 case .antigravityIDE:
                     oldFile = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Antigravity IDE/proxy_config.json")
-                case .gemini:
-                    oldFile = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/AntigravityProxy/gemini/Config/proxy_config.json")
                 }
                 if FileManager.default.fileExists(atPath: oldFile.path), !paths.contains(oldFile) {
                     paths.append(oldFile)

@@ -16,29 +16,11 @@ import Foundation
 /// 用路径子串而非 bundle id，是因为 helper 进程与主进程同属一个 `.app` 目录，一条
 /// 标记就能覆盖它们，且 dylib 侧不需要读取 bundle id。
 struct FakeIPBypassService {
-    /// Gemini 的可执行路径标记（覆盖 `Gemini_Unlocked.app` 及其 helper）。
-    private static let geminiMarkers = ["Gemini_Unlocked.app", "Gemini.app"]
-
-    /// 修复/启动 Gemini 前调用：把 Gemini 加入排除名单，并确保全局 FakeIP 仍开启。
-    static func applyForGemini() throws {
-        try mutateConfig { root in
-            var fakeIP = (root["fake_ip"] as? [String: Any]) ?? [:]
-            // 兼容历史版本：0.0.x 曾把全局开关关掉，这里自愈回来
-            fakeIP["enabled"] = true
-
-            var excluded = Set((fakeIP["exclude_processes"] as? [String]) ?? [])
-            for marker in geminiMarkers { excluded.insert(marker) }
-            fakeIP["exclude_processes"] = excluded.sorted()
-            root["fake_ip"] = fakeIP
-        }
-    }
-
     /// 修复/启动依赖隧道回连的目标（Antigravity / Antigravity IDE / CLI）前调用：
     /// 只确保全局 FakeIP 开启。
     ///
-    /// 绝不能在这里清理排除名单：排除项是「按应用」的长期策略，若因启动
-    /// Antigravity 就把 Gemini 从名单里删掉，用户之后双击 Gemini 会立刻退回
-    /// FakeIP 死地址、窗口不显示。多应用共存时两者互不干扰才是正确语义。
+    /// 绝不能在这里清理排除名单：排除项是「按应用」的长期策略，清掉会让被排除的
+    /// 应用重新掉回 FakeIP 死地址。多应用共存时互不干扰才是正确语义。
     static func applyForTunnelApps() throws {
         try mutateConfig { root in
             var fakeIP = (root["fake_ip"] as? [String: Any]) ?? [:]

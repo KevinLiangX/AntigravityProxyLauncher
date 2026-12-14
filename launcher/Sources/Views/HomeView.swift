@@ -1319,50 +1319,37 @@ private struct ProxyStatusInfo: View {
 private struct MitmToggleRow: View {
     @EnvironmentObject private var appState: LauncherAppState
 
-    private var isGemini: Bool { appState.selectedApp == .gemini }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 7) {
                 Circle()
-                    .fill(isGemini ? Color.secondary.opacity(0.5)
-                          : ((appState.proxyConfigDraft.mitm?.modelRoutingEnabled ?? false) ? Color.purple : Color.secondary.opacity(0.5)))
+                    .fill((appState.proxyConfigDraft.mitm?.modelRoutingEnabled ?? false) ? Color.purple : Color.secondary.opacity(0.5))
                     .frame(width: 6.5, height: 6.5)
 
-                Text(isGemini
-                     ? "不支持"
-                     : ((appState.proxyConfigDraft.mitm?.modelRoutingEnabled ?? false) ? "已开启" : "未开启"))
+                Text((appState.proxyConfigDraft.mitm?.modelRoutingEnabled ?? false) ? "已开启" : "未开启")
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(isGemini ? Color.secondary : Color.primary.opacity(0.85))
+                    .foregroundStyle(Color.primary.opacity(0.85))
 
                 Spacer(minLength: 4)
 
-                if isGemini {
-                    Text("独立通道")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                } else {
-                    Toggle("", isOn: Binding(
-                        get: { appState.proxyConfigDraft.mitm?.modelRoutingEnabled ?? false },
-                        set: { newValue in
-                            if appState.proxyConfigDraft.mitm != nil {
-                                appState.proxyConfigDraft.mitm?.modelRoutingEnabled = newValue
-                            } else {
-                                appState.proxyConfigDraft.mitm = .init(modelRoutingEnabled: newValue)
-                            }
-                            appState.saveProxyConfig()
+                Toggle("", isOn: Binding(
+                    get: { appState.proxyConfigDraft.mitm?.modelRoutingEnabled ?? false },
+                    set: { newValue in
+                        if appState.proxyConfigDraft.mitm != nil {
+                            appState.proxyConfigDraft.mitm?.modelRoutingEnabled = newValue
+                        } else {
+                            appState.proxyConfigDraft.mitm = .init(modelRoutingEnabled: newValue)
                         }
-                    ))
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
-                    .labelsHidden()
-                    .help("切换后会自动重启本地网关并生效")
-                }
+                        appState.saveProxyConfig()
+                    }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .labelsHidden()
+                .help("切换后会自动重启本地网关并生效")
             }
 
-            Text(isGemini
-                 ? "Gemini 为独立应用通道，无需模型映射"
-                 : "将 AI 接口请求重定向至本地转译代理，切换后自动重启网关生效")
+            Text("将 AI 接口请求重定向至本地转译代理，切换后自动重启网关生效")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

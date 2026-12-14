@@ -55,9 +55,6 @@ enum ProxyDeliveryMode {
             return true
         case .appBundle:
             switch app {
-            case .gemini:
-                // 原生 Network.framework，需要 root SNI 分流器。
-                return true
             case .antigravityIDE:
                 // IDE 是 VS Code 分支：模型请求走 Electron/Chromium 网络栈，
                 // 不读 HTTPS_PROXY（实测无效），但认 VS Code 的 http.proxy 设置

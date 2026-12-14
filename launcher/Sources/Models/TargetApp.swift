@@ -8,7 +8,6 @@ enum TargetType {
 enum TargetApp: String, Codable, CaseIterable, Identifiable {
     case antigravity
     case antigravityIDE
-    case gemini
     case agy
     case codex
 
@@ -16,7 +15,7 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
 
     var targetType: TargetType {
         switch self {
-        case .antigravity, .antigravityIDE, .gemini: return .appBundle
+        case .antigravity, .antigravityIDE: return .appBundle
         case .agy, .codex: return .cliBinary
         }
     }
@@ -25,19 +24,18 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .antigravity: return "ANTIGRAVITY"
         case .antigravityIDE: return "ANTIGRAVITY_IDE"
-        case .gemini: return "GEMINI"
         case .agy: return "CLI"
         case .codex: return "CODEX"
         }
     }
 
     /// Source type for model routing categorization.
-    /// - "google": Google-ecosystem apps (Antigravity, Antigravity IDE, Gemini, Agy)
+    /// - "google": Google-ecosystem apps (Antigravity, Antigravity IDE, Agy)
     /// - nil: not yet supported (Codex)
     var sourceType: String? {
         switch self {
         case .codex: return nil
-        case .gemini, .antigravity, .antigravityIDE, .agy: return "google"
+        case .antigravity, .antigravityIDE, .agy: return "google"
         }
     }
 
@@ -45,7 +43,6 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .antigravity: return "gauge.with.needle"
         case .antigravityIDE: return "macwindow.badge.plus"
-        case .gemini: return "sparkles"
         case .agy: return "terminal.fill"
         case .codex: return "cube.fill"
         }
@@ -55,7 +52,6 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .antigravity: return "Antigravity"
         case .antigravityIDE: return "Antigravity IDE"
-        case .gemini: return "Gemini"
         case .agy: return "Agy CLI"
         case .codex: return "Codex"
         }
@@ -65,7 +61,6 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .antigravity: return "com.google.antigravity"
         case .antigravityIDE: return "com.google.antigravity-ide"
-        case .gemini: return "com.google.GeminiMacOS"
         case .agy, .codex: return ""
         }
     }
@@ -74,7 +69,6 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .antigravity: return "/Applications/Antigravity.app"
         case .antigravityIDE: return "/Applications/Antigravity IDE.app"
-        case .gemini: return "/Applications/Gemini.app"
         case .agy: return "~/.local/bin/agy"
         case .codex: return "~/.local/bin/codex"
         }
@@ -83,8 +77,8 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
     /// 是否通过代理环境变量把流量导到 MITM 网关（进而需要 `SSL_CERT_FILE`）。
     ///
     /// 这是"补丁里该不该出现 SSL_CERT_FILE"的**唯一**判据，PatchService 与证书状态
-    /// 判定必须共用它，否则会出现「状态说没注入、其实这个目标本来就不注入」的误报：
-    /// Gemini 走的是 dylib 内联拦截，不经过 18081 的 MITM 网关，所以从来不需要这个变量。
+    /// 判定必须共用它，否则会出现「状态说没注入、其实这个目标本来就不注入」的误报
+    /// （历史反例：Gemini 目标走 dylib 内联拦截、从不经过 18081，现已整体移除）。
     var injectsProxyEnvironment: Bool {
         switch self {
         case .antigravity, .antigravityIDE:
@@ -93,8 +87,6 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         case .agy, .codex:
             // CLI wrapper 里带条件 export
             return true
-        case .gemini:
-            return false
         }
     }
 
@@ -102,7 +94,6 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .antigravity: return "Antigravity_Unlocked.app"
         case .antigravityIDE: return "Antigravity IDE_Unlocked.app"
-        case .gemini: return "Gemini_Unlocked.app"
         case .agy: return "agy"
         case .codex: return "codex"
         }
@@ -110,7 +101,7 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
 
     var launchArguments: [String] {
         switch self {
-        // Chromium/Electron flags. Gemini is a native Swift app: feeding it
+        // Chromium/Electron flags. 原生 App（非 Electron）不能收这些参数：
         // `--use-mock-keychain` makes its OAuth layer use a volatile mock
         // keychain, so the stored Google account is never read and every launch
         // starts a brand-new sign-in (`signinStatus=noActiveAccount` →
@@ -118,7 +109,7 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         // Only the Electron targets may receive these flags.
         case .antigravity, .antigravityIDE:
             return ["--use-mock-keychain", "--password-store=basic"]
-        case .gemini, .agy, .codex:
+        case .agy, .codex:
             return []
         }
     }
@@ -138,7 +129,7 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
                 "HTTP_PROXY": "http://127.0.0.1:18081",
                 "NO_PROXY": "127.0.0.1,localhost"
             ]
-        case .gemini, .agy, .codex:
+        case .agy, .codex:
             return [:]
         }
     }
@@ -148,7 +139,6 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .antigravity: return "Antigravity"
         case .antigravityIDE: return "Electron"
-        case .gemini: return "Gemini"
         case .agy: return "agy"
         case .codex: return "codex"
         }
@@ -168,7 +158,7 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
             return [
                 "com.google.antigravity-ide.helper"
             ]
-        case .gemini, .agy, .codex:
+        case .agy, .codex:
             return []
         }
     }
@@ -213,7 +203,7 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .agy:
             return ["AGY_CLI_DISABLE_AUTO_UPDATE": "1"]
-        case .antigravity, .antigravityIDE, .gemini, .codex:
+        case .antigravity, .antigravityIDE, .codex:
             return [:]
         }
     }

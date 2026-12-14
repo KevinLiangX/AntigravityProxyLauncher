@@ -95,11 +95,7 @@ final class LaunchService {
         // 启动前对齐 FakeIP 策略：历史版本把「是否需要 FakeIP」放在全局开关上，
         // 导致多应用共存时互相踩。现在改成按进程排除，这里保证配置与当前目标一致，
         // 用户直接点「启动」（不走修复）也不会拿到过期的配置。
-        if FileSystemPaths.activeApp == .gemini {
-            try? FakeIPBypassService.applyForGemini()
-        } else {
-            try? FakeIPBypassService.applyForTunnelApps()
-        }
+        try? FakeIPBypassService.applyForTunnelApps()
 
         prepareIDEProxySettings()
 
@@ -200,7 +196,7 @@ final class LaunchService {
         _ = try? CommandRunner.run("/usr/bin/xattr", ["-cr", appPath])
 
         let activeApp = FileSystemPaths.activeApp
-        if activeApp == .gemini || activeApp == .antigravityIDE {
+        if activeApp == .antigravityIDE {
             let executablePath = FileSystemPaths.patchedApp
                 .appendingPathComponent("Contents/MacOS/\(activeApp.executableName)").path
             _ = try? CommandRunner.run("/usr/bin/xattr", ["-cr", executablePath])

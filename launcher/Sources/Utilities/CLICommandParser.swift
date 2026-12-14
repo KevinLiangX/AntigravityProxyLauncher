@@ -45,7 +45,7 @@ Usage:
     \(executableName) --doctor
     \(executableName) --export-diagnostics
     \(executableName) --verify-patched
-    \(executableName) --verify-all      # 逐个目标检查 Antigravity / IDE / Gemini / agy
+    \(executableName) --verify-all      # 逐个目标检查 Antigravity / IDE / agy / codex
     \(executableName) --restart-gateway # 按最新配置重启本地网关（18081）
     \(executableName) --patch-and-launch
     \(executableName) --help

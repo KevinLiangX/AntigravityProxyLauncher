@@ -213,6 +213,52 @@ Antigravity IDE 2.10.0 → 阈值 (2, 10)：≥ 走 settings.json
 tail -f ~/.config/antigravity/mitm_proxy.log | grep -iE "cloudcode|LLMRouter"
 ```
 
+## 移除 Gemini 目标（BREAKING）
+
+Gemini 不需要我们：
+
+| 测试 | 结果 |
+|---|---|
+| 给 `HTTPS_PROXY=127.0.0.1:18081` 启动，等 25s | 网关**零连接**（它不读环境变量） |
+| 同时观测 Clash | `lh3.googleusercontent.com:443 ← Gemini`，读系统代理 |
+
+也就是说它本来就能走系统代理正常访问，我们的接管对它既不必要也不可行
+（per-app 只能靠 dylib + root SNI 分流器，而它打的是 `gemini.google.com` 的
+web 接口，不是 `cloudcode-pa` 的 `/v1internal`，模型映射那套翻译器也不适配）。
+
+因此 3.0.0 移除：
+
+- `TargetApp.gemini` 及全部分支（目标列表里不再出现）
+- `SNIRedirectService`（root 443 分流器）与 `tools/sni_redirect`（7.2 MB）
+- `FakeIPBypassService.applyForGemini`、`configureGeminiSpecialPermissions`
+- `compatibility.json` 的 `com.google.GeminiMacOS` 规则
+- 构建脚本里的 sni_redirect 构建/打包步骤
+
+附带收益：不再需要 root 常驻进程，不再碰 `/etc/hosts` 与系统钥匙串。
+
+**升级注意**：2.x 装过的 root 分流器可能还留在系统里，清理：
+
+```bash
+scripts/uninstall_legacy_sni.sh   # 卸载 LaunchDaemon + 删除 plist/二进制
+```
+
+## agy 验证：映射本来就生效
+
+`agy` 曾被认为「能连但没映射」。实测（`agy --log-file` + 网关日志）：
+
+```
+agy 自身日志: 15 次 https://daily-cloudcode-pa.googleapis.com
+网关:         Intercepted: daily-cloudcode-pa/v1internal:streamGenerateContent
+              Detected model: claude-sonnet-5-5-medium
+              Rule matched → 杭州DeepSeek1017 @ local-vllm-33CBB65E
+```
+
+它与主 App 打同一个端点、同一套 `/v1internal` 协议，所以 wrapper 里的
+`export HTTPS_PROXY` 已经足够。
+
+顺带排除一个猜想：`aicode.googleapis.com`（曾出现 534 次隧道）**不需要**加进
+MITM 白名单——把它加进去跑 `agy -p` 结果完全一致，回滚后映射照常。
+
 ## 已知限制
 
 - **Chromium 侧不进网关**：它读系统代理（7897），所以 UI 里的模型目录不是「窗口改写后」的视图；

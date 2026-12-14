@@ -89,30 +89,13 @@ final class PatchService {
             // 修复完成后自动清理隔离属性，避免 Gatekeeper 提示
             report("清理修复包隔离属性 (xattr)", onProgress: onProgress)
             try clearExtendedAttributesAfterSigning()
-            
-            // 针对 Gemini 应用，额外处理钥匙串访问权限
-            if FileSystemPaths.activeApp == .gemini {
-                report("配置 Gemini 特殊权限", onProgress: onProgress)
-                try configureGeminiSpecialPermissions()
 
-                // Gemini 用 Network.framework 在框架内部建连，dylib 的 connect hook 拦不到，
-                // 只能把域名解析到 127.0.0.1 再由本地 SNI 分流器接管。缺了这一步，
-                // 应用能开窗口但所有 Google 请求都会 code=14。
-                report("安装本地 SNI 分流器", onProgress: onProgress)
-                do {
-                    try SNIRedirectService().installIfNeeded { [weak self] msg in
-                        self?.report(msg, onProgress: onProgress)
-                    }
-                } catch {
-                    report("⚠️ SNI 分流器未就绪：\(error.localizedDescription)", onProgress: onProgress)
-                }
-            } else if prefersEnvironmentOnlyRouting {
+            if prefersEnvironmentOnlyRouting {
                 // ≥2.39 目标：Go 组件读环境变量即可进网关，FakeIP 与 SNI 分流器都不再需要。
                 // 保留这套能力但默认不启用，避免 198.18.0.0/15 与 mihomo fake-ip 段冲突。
                 report("环境变量模式：跳过 FakeIP 隧道与 SNI 分流器", onProgress: onProgress)
             } else {
-                // 注意：这里只确保 FakeIP 开启，绝不清理排除名单 —— 否则会顺手
-                // 删掉 Gemini 的排除项，让 Gemini 重新掉回 code=14。
+                // 注意：这里只确保 FakeIP 开启，绝不清理排除名单。
                 report("确认 FakeIP 隧道配置", onProgress: onProgress)
                 try? FakeIPBypassService.applyForTunnelApps()
             }
@@ -500,50 +483,7 @@ final class PatchService {
         _ = try? CommandRunner.run("/usr/bin/xattr", ["-cr", appPath])
     }
     
-    /// 配置 Gemini 应用的特殊权限
-    private func configureGeminiSpecialPermissions() throws {
-        let appPath = FileSystemPaths.patchedApp.path
-        let bundleID = FileSystemPaths.activeApp.bundleIdentifier
 
-        // 0. Gemini 的 gRPC 传输层走 Network.framework，其 connect() 发生在 dyld
-        //    共享缓存内部，DYLD_INTERPOSE(my_connect, connect) 拦不到。若 dylib 仍然把
-        //    域名解析成 FakeIP，这些连接会直接拨 198.18.x.x —— 该网段又被 mihomo TUN
-        //    的 `IP-CIDR,198.18.0.0/15,DIRECT` 规则吞掉，于是连接秒失败，网络层报
-        //    iRPC code=14 (UNAVAILABLE)，App 卡在 isRecoveringFromError、窗口不显示。
-        //    现行方案：把 Gemini 的域名解析到本地回环（fake_ip.bypass_cidr，默认
-        //    127.0.0.1/32），再由 root 的 sni_redirect 守护进程按 TLS SNI 还原目标域名、
-        //    经上游 SOCKS5 做纯隧道转发。所以这里把 Gemini 排除出 FakeIP 名单，
-        //    而不是让它走真实地址。
-        try FakeIPBypassService.applyForGemini()
-        report("已将 Gemini 加入 FakeIP 排除名单（不影响 Antigravity / CLI）", onProgress: nil)
-
-        // 1. 重置 TCC 权限数据库中的旧记录，避免冲突
-        _ = try? CommandRunner.run("/usr/bin/tccutil", ["reset", "All", bundleID])
-        _ = try? CommandRunner.run("/usr/bin/tccutil", ["reset", "All", "com.google.GeminiMacOS"])
-        
-        // 2. 针对钥匙串访问权限，清理旧的钥匙串条目
-        // 注意：这需要用户首次启动时输入密码，但之后就不会再提示
-        let keychainIdentities = [
-            "Gemini",
-            "com.google.GeminiMacOS",
-            "Gemini_Unlocked"
-        ]
-        
-        for identity in keychainIdentities {
-            // 尝试删除可能冲突的钥匙串条目
-            _ = try? CommandRunner.run(
-                "/usr/bin/security",
-                ["delete-generic-password", "-s", identity, "-a", identity]
-            )
-        }
-        
-        // 3. 设置应用包权限，确保有执行权限
-        _ = try? CommandRunner.run("/bin/chmod", ["-R", "+x", appPath])
-        
-        // 4. 清理 LaunchServices 缓存，确保系统识别新的签名
-        _ = try? CommandRunner.run("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", 
-                                     ["-f", "-r", appPath])
-    }
 
     private func resolveDylibSource() throws -> URL {
         let fm = FileManager.default

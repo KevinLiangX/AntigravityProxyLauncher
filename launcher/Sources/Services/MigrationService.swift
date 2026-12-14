@@ -5,7 +5,7 @@ struct MigrationService {
         switch FileSystemPaths.activeApp {
         case .antigravity, .antigravityIDE:
             break
-        case .gemini, .agy, .codex:
+        case .agy, .codex:
             return
         }
 
@@ -51,7 +51,7 @@ struct MigrationService {
                     return name == "antigravity" || name.hasSuffix(".antigravity")
                 case .antigravityIDE:
                     return name.contains("antigravity") && name.contains("ide")
-                case .gemini, .agy, .codex:
+                case .agy, .codex:
                     return false
                 }
             }()
@@ -86,12 +86,6 @@ struct MigrationService {
                     "com.google.antigravity-ide",
                     "com.google.antigravity-ide.helper",
                     "Antigravity IDE_Unlocked"
-                ]
-            case .gemini:
-                return [
-                    "Gemini",
-                    "com.google.GeminiMacOS",
-                    "Gemini_Unlocked"
                 ]
             case .agy, .codex:
                 return []

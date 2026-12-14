@@ -179,7 +179,7 @@ struct ProxySettingsView: View {
                 icon: "cpu",
                 iconColor: .purple,
                 title: "功能与行为",
-                subtitle: "日志详细程度、模型映射开关与 FakeIP 隧道参数"
+                subtitle: "日志详细程度、模型映射开关，以及仅为老版本目标保留的 FakeIP 参数"
             )
 
             VStack(spacing: 0) {
@@ -207,7 +207,7 @@ struct ProxySettingsView: View {
 
                 rowDivider
 
-                FormRow(title: "FakeIP 隧道", subtitle: "用 198.18.0.0/15 段承载域名级隧道，Electron 目标依赖它") {
+                FormRow(title: "FakeIP 隧道", subtitle: "仅 Antigravity < 2.39 与 Gemini 需要；≥ 2.39 改用 LSEnvironment 环境变量注入，不需要 FakeIP") {
                     Toggle("", isOn: $appState.proxyConfigDraft.fakeIP.enabled)
                         .toggleStyle(.switch)
                         .controlSize(.small)
@@ -217,7 +217,7 @@ struct ProxySettingsView: View {
                 if appState.proxyConfigDraft.fakeIP.enabled {
                     rowDivider
 
-                    FormRow(title: "FakeIP 网段", subtitle: "CIDR 形式；与 Clash 的 fake-ip-filter 冲突时需自行调整") {
+                    FormRow(title: "FakeIP 网段", subtitle: "CIDR 形式；Clash 的 fake-ip 段默认也是 198.18.0.0/15，两边重叠会互相抢流量") {
                         TextField("198.18.0.0/15", text: $appState.proxyConfigDraft.fakeIP.cidr)
                             .textFieldStyle(.plain)
                             .font(.system(size: 12, design: .monospaced))

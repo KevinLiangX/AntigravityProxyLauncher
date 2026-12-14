@@ -1098,6 +1098,17 @@ private struct OverviewView: View {
         )
     }
 
+    /// 不同目标「为什么不需要修复」的原因不一样，说错了比不说更误导。
+    private var repairNotNeededExplanation: String {
+        let version = appState.appInfo?.version ?? "未知"
+        switch appState.selectedApp {
+        case .antigravityIDE:
+            return "IDE 的模型请求走 Electron 网络栈，不读环境变量；启动时会把 http.proxy 写进 IDE 的 settings.json（只影响该 IDE，不动系统代理），因此不需要 dylib 注入。"
+        default:
+            return "当前版本 \(version) 的模型请求直接读环境变量代理，点「启动应用」即可接入网关；dylib 注入只对 Gemini、CLI 工具和 2.39 以下的旧版本需要。"
+        }
+    }
+
     /// 不需要修复时替代按钮位置的说明：解释「为什么这里没有修复按钮」，
     /// 而不是让用户以为功能丢了。
     private var repairNotNeededHint: some View {
@@ -1105,7 +1116,7 @@ private struct OverviewView: View {
             Label("此版本无需修复", systemImage: "checkmark.seal.fill")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.green)
-            Text("当前版本 \(appState.appInfo?.version ?? "未知") 的模型请求直接读环境变量代理，点「启动应用」即可接入网关；dylib 注入只对 Gemini、CLI 工具和 2.39 以下的旧版本需要。")
+            Text(repairNotNeededExplanation)
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

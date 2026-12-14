@@ -8,7 +8,9 @@ import Foundation
 ///
 ///   - Gemini：Network.framework 内建连接，`connect()` 拦不到，需要 root SNI 分流器
 ///   - CLI（`agy` / `codex`）：没有 `LSEnvironment` 概念，只能由 wrapper export
-///   - Antigravity / IDE **< 2.39**：那些版本的 Go 组件不读环境变量代理
+///   - Antigravity **< 2.39**：那些版本的 Go 组件不读环境变量代理
+///
+/// 反例（不需要 dylib）：Antigravity IDE —— 它走 VS Code 的 `http.proxy` 设置。
 ///
 /// 判据集中在这里，避免 UI 与 PatchService 各写一份版本比较而漂移。
 enum ProxyDeliveryMode {
@@ -49,7 +51,13 @@ enum ProxyDeliveryMode {
             case .gemini:
                 // 原生 Network.framework，需要 root SNI 分流器。
                 return true
-            case .antigravity, .antigravityIDE:
+            case .antigravityIDE:
+                // IDE 是 VS Code 分支：模型请求走 Electron/Chromium 网络栈，
+                // 不读 HTTPS_PROXY（实测无效），但认 VS Code 的 http.proxy 设置。
+                // 因此它既不需要 dylib，也不需要环境变量，改的是 settings.json
+                // （见 IDEProxySettingsService）。
+                return false
+            case .antigravity:
                 let resolved = version ?? installedVersion(of: FileSystemPaths.targetApp)
                 guard let resolved else {
                     // 读不到版本时按「需要注入」处理：宁可多修一次，也不让用户点启动后静默失败。

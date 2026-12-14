@@ -101,6 +101,8 @@ final class LaunchService {
             try? FakeIPBypassService.applyForTunnelApps()
         }
 
+        prepareIDEProxySettings()
+
         let config = NSWorkspace.OpenConfiguration()
         let activeApp = FileSystemPaths.activeApp
         config.arguments = activeApp.launchArguments
@@ -240,6 +242,8 @@ final class LaunchService {
             throw LaunchError.appBundleLaunchFailed(unhealthy)
         }
 
+        prepareIDEProxySettings()
+
         var env = ProcessInfo.processInfo.environment
         // 继承来的代理变量一律清掉再重设：残留的 ALL_PROXY / 小写变体
         // 会让 Go 走与这里不一致的链路，排查时极难定位。
@@ -276,6 +280,21 @@ final class LaunchService {
             return "免修复直启：已注入 HTTPS_PROXY=\(proxy)，SSL_CERT_FILE=\(env["SSL_CERT_FILE"] != nil ? "已就绪" : "未找到合并信任库")"
         } catch {
             throw LaunchError.appBundleLaunchFailed("启动失败: \(error.localizedDescription)")
+        }
+    }
+
+    /// IDE 走它自己的 `http.proxy` 设置（不读环境变量），启动前把三行合并进 settings.json。
+    /// 失败不阻塞启动——但必须写日志，否则用户只会看到"IDE 连不上"而无从排查。
+    private func prepareIDEProxySettings() {
+        guard FileSystemPaths.activeApp == .antigravityIDE else { return }
+        let outcome = IDEProxySettingsService.applyForInstalledIDE(
+            gatewayHostPort: "127.0.0.1:\(Self.gatewayPort)"
+        )
+        switch outcome.status {
+        case .applied, .alreadyConfigured:
+            LauncherLogger.info("IDE 代理设置：\(outcome.message)")
+        case .manualRequired, .failed:
+            LauncherLogger.warn("IDE 代理设置未生效：\(outcome.message)")
         }
     }
 

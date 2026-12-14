@@ -85,6 +85,13 @@ struct LauncherDoctor {
             }
             let version = info.version
             let verdict: String
+            // 免修复目标没有「修复版」这一步：它装好且版本够新就算通过，
+            // 拿 missing 判它会把正常环境报成失败。
+            if !ProxyDeliveryMode.requiresDylibInjection(app: app, version: version) {
+                let name = app.rawValue.padding(toLength: 16, withPad: " ", startingAt: 0)
+                print("\(name) v\(version.padding(toLength: 18, withPad: " ", startingAt: 0)) 免修复直启 (ready, no patch needed)")
+                continue
+            }
             switch health.evaluate(targetVersion: version) {
             case .missing:
                 verdict = "已安装但未修复 (missing)"

@@ -115,7 +115,8 @@ struct AntigravityProxyLauncherApp: App {
 
             ForEach(visibleMenuBarApps) { app in
                 let status = appState.allAppStatuses[app]
-                    ?? MenuBarAppStatus(app: app, isInstalled: false, isRunning: false, isPatched: false)
+                    ?? MenuBarAppStatus(app: app, isInstalled: false, isRunning: false, isPatched: false,
+                                        needsPatch: ProxyDeliveryMode.requiresDylibInjection(app: app))
 
                 Menu {
                     if status.isRunning {

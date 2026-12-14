@@ -14,12 +14,14 @@ struct MenuBarAppStatus {
     let isInstalled: Bool
     let isRunning: Bool
     let isPatched: Bool
+    /// 该目标是否必须靠修复版（dylib 注入）才能接入网关。
+    let needsPatch: Bool
 
     var statusText: String {
         if isRunning { return "运行中" }
-        if isPatched { return "已就绪" }
-        if isInstalled { return "已安装" }
-        return "未安装"
+        if !isInstalled { return "未安装" }
+        if needsPatch { return isPatched ? "已就绪" : "需修复" }
+        return "可直接启动"
     }
 }
 
@@ -160,15 +162,21 @@ final class LauncherAppState: ObservableObject {
         appInfo = app
 
         let newStatus: AppStatus
-        switch patchedAppHealthService.evaluate(targetVersion: app.version) {
-        case .missing:
-            newStatus = .patchedAppMissing
-        case .ready:
-            newStatus = launchService.isPatchedAppRunning() ? .running : .patchedReady
-        case .outdated:
-            newStatus = .patchedAppOutdated
-        case .repairRequired(let message):
-            newStatus = .repairRequired(message)
+        // 免修复目标根本不存在「修复版」这个概念：拿修复版的健康检查去判它，
+        // 只会得到「未发现修复版」这种既不是错误、也说不清现在的状态。
+        if !ProxyDeliveryMode.requiresDylibInjection(app: selectedApp, version: app.version) {
+            newStatus = launchService.isOriginalAppRunning() ? .runningOriginal : .readyToLaunch
+        } else {
+            switch patchedAppHealthService.evaluate(targetVersion: app.version) {
+            case .missing:
+                newStatus = .needsPatch
+            case .ready:
+                newStatus = launchService.isPatchedAppRunning() ? .running : .patchedReady
+            case .outdated:
+                newStatus = .patchedAppOutdated
+            case .repairRequired(let message):
+                newStatus = .repairRequired(message)
+            }
         }
 
         if preservingError, case .error = status { return }
@@ -303,7 +311,7 @@ final class LauncherAppState: ObservableObject {
                 await MainActor.run {
                     self.appendLog(note)
                     self.appendLog("启动成功！模型映射已生效，目标应用未被修改。")
-                    self.status = .running
+                    self.status = .runningOriginal
                     self.isRunningWorkflow = false
                     self.refreshStatusOnly()
                 }
@@ -797,13 +805,17 @@ final class LauncherAppState: ObservableObject {
                 }
                 return FileManager.default.fileExists(atPath: FileSystemPaths.patchedApp.path)
             }()
-            let isRunning = launchService.isPatchedAppRunning()
+            let version = ProxyDeliveryMode.installedVersion(of: FileSystemPaths.targetApp)
+            let needsPatch = ProxyDeliveryMode.requiresDylibInjection(app: app, version: version)
+            // 免修复目标跑的是原件，只看修复版会永远显示"未运行"。
+            let isRunning = launchService.isPatchedAppRunning() || launchService.isOriginalAppRunning()
 
             statuses[app] = MenuBarAppStatus(
                 app: app,
                 isInstalled: isInstalled,
                 isRunning: isRunning,
-                isPatched: patchedExists
+                isPatched: patchedExists,
+                needsPatch: needsPatch
             )
         }
         allAppStatuses = statuses

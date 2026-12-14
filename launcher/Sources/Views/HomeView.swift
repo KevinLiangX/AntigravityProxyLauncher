@@ -311,11 +311,11 @@ private struct OverviewView: View {
 
     private var statusColor: Color {
         switch appState.status {
-        case .running, .patchedReady:
+        case .running, .runningOriginal, .patchedReady, .readyToLaunch:
             return .green
         case .patching, .launching, .cleaning:
             return .blue
-        case .targetAppInstalled, .patchedAppMissing, .patchedAppOutdated:
+        case .needsPatch, .patchedAppOutdated:
             return .orange
         case .targetAppMissing, .targetAppUnsupportedVersion, .error, .repairRequired:
             return .red
@@ -324,7 +324,7 @@ private struct OverviewView: View {
 
     private var statusSymbol: String {
         switch appState.status {
-        case .running:
+        case .running, .runningOriginal:
             return "checkmark.circle.fill"
         case .patchedReady:
             return "bolt.badge.clock.fill"
@@ -421,7 +421,7 @@ private struct OverviewView: View {
         }
     }
 
-    /// 目标应用切换器：每个目标带实时状态呼吸点（运行中 / 已就绪 / 已安装 / 未安装）
+    /// 目标应用切换器：每个目标带实时状态呼吸点（运行中 / 可直接启动 / 已就绪 / 需修复 / 未安装）
     private func appSwitcher(compact: Bool) -> some View {
         HStack(spacing: 3) {
             let apps = TargetApp.allCases.filter { $0 != .codex }
@@ -480,12 +480,16 @@ private struct OverviewView: View {
         .fixedSize()
     }
 
+    /// 目标切换器上的状态点：
+    /// 绿=运行中，青=免修复就绪（点了就能用），蓝=修复版已就绪，
+    /// 橙=装了但还差一步（需要修复），灰=未安装。
     private func statusColor(for status: MenuBarAppStatus?) -> Color {
         guard let status else { return Color.secondary.opacity(0.35) }
         if status.isRunning { return .green }
+        if !status.isInstalled { return Color.secondary.opacity(0.35) }
+        if !status.needsPatch { return .teal }
         if status.isPatched { return .blue }
-        if status.isInstalled { return .orange }
-        return Color.secondary.opacity(0.35)
+        return .orange
     }
 
     private var refreshButton: some View {
@@ -746,7 +750,7 @@ private struct OverviewView: View {
 
                     // 免修复目标不产生修复产物，所以平时不摆「清理环境」；
                     // 但 2.x 留下的修复副本可能还在盘上，只有它真的存在时才露出入口。
-                    if appState.status == .patchedReady || appState.status == .patchedAppOutdated {
+                    if appState.allAppStatuses[appState.selectedApp]?.isPatched == true {
                         cleanEnvironmentButton
                     }
 

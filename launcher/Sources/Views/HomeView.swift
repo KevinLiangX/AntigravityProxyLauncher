@@ -685,7 +685,14 @@ private struct OverviewView: View {
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(.secondary)
 
-            if appState.appInfo != nil {
+            if appState.appInfo != nil && !isAppInfoCurrent {
+                // 切换目标的过渡帧：还没拿到新目标的信息，先不给按钮，
+                // 否则会先画一遍上一个应用的按钮再跳变。
+                Label("正在读取目标应用信息…", systemImage: "hourglass")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .labelStyle(.titleAndIcon)
+            } else if appState.appInfo != nil {
                 if appState.selectedApp.targetType == .cliBinary {
                     // CLI：wrapper 注入是唯一通道，保持「先修复再验证」。
                     if appState.status == .running {
@@ -1116,10 +1123,28 @@ private struct OverviewView: View {
 
     /// 当前目标是否需要「修复」才能接上网关（判据见 ProxyDeliveryMode）。
     private var needsPatch: Bool {
+        // 版本必须从「当前选中目标」的包里现读，不能借 appInfo ——
+        // 切换目标的那一帧里 appInfo 还是上一个应用的版本，拿它判定会让
+        // <2.39 的目标（IDE 2.10）瞬间满足注入条件，冒出「修复应用」再消失。
         ProxyDeliveryMode.requiresDylibInjection(
             app: appState.selectedApp,
-            version: appState.appInfo?.version
+            version: ProxyDeliveryMode.installedVersion(of: FileSystemPaths.targetApp)
         )
+    }
+
+    /// appInfo 是否已经描述「当前选中的目标」。
+    ///
+    /// 切换目标时 appInfo 是异步刷新的，这一帧里它仍属于上一个应用：
+    /// 此时任何基于它的判断（版本、bundle id、路径）都会指向错误的对象，
+    /// 结果就是操作区先渲染一遍旧状态的按钮再跳变。宁可显示「读取中」。
+    private var isAppInfoCurrent: Bool {
+        guard let info = appState.appInfo else { return false }
+        switch appState.selectedApp.targetType {
+        case .appBundle:
+            return info.bundleIdentifier == appState.selectedApp.bundleIdentifier
+        case .cliBinary:
+            return true
+        }
     }
 
     /// 不同目标「为什么不需要修复」的原因不一样，说错了比不说更误导。

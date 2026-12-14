@@ -15,10 +15,12 @@ enum LauncherCLICommandParser {
     static func parse(from args: [String]) -> LauncherCLICommand {
         let cliArgs = Array(args.dropFirst())
 
-        for arg in cliArgs {
-            if arg == "--" {
-                continue
-            }
+        var index = 0
+        while index < cliArgs.count {
+            let arg = cliArgs[index]
+            index += 1
+            if arg == "--" { continue }
+            if arg == "--target" { index += 1; continue }   // 由 CLI 入口消费
 
             switch arg {
             case "--doctor": return .doctor
@@ -46,6 +48,7 @@ Usage:
     \(executableName) --export-diagnostics
     \(executableName) --verify-patched
     \(executableName) --verify-all      # 逐个目标检查 Antigravity / IDE / agy / codex
+    \(executableName) --target agy --patch-and-launch   # 只对指定目标生成 wrapper
     \(executableName) --restart-gateway # 按最新配置重启本地网关（18081）
     \(executableName) --patch-and-launch
     \(executableName) --help

@@ -13,14 +13,18 @@ struct MenuBarAppStatus {
     let app: TargetApp
     let isInstalled: Bool
     let isRunning: Bool
+    /// 只有 CLI 会落盘产物（wrapper），App 目标恒为 false。
     let isPatched: Bool
-    /// 该目标是否必须靠修复版（dylib 注入）才能接入网关。
-    let needsPatch: Bool
+    /// 该目标是否靠 wrapper 接入网关（3.0.0 只有 CLI）。
+    let needsWrapper: Bool
+    /// 版本低于门槛：只能升级，点启动不会接入网关。
+    let isVersionUnsupported: Bool
 
     var statusText: String {
         if isRunning { return "运行中" }
         if !isInstalled { return "未安装" }
-        if needsPatch { return isPatched ? "已就绪" : "需修复" }
+        if isVersionUnsupported { return "需升级" }
+        if needsWrapper { return isPatched ? "已就绪" : "需生成" }
         return "可直接启动"
     }
 }
@@ -108,7 +112,7 @@ final class LauncherAppState: ObservableObject {
         launchService.onAppTerminated = { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
-                self.appendLog("修复版应用已退出")
+                self.appendLog("应用已退出")
                 self.refresh()
             }
         }
@@ -119,12 +123,10 @@ final class LauncherAppState: ObservableObject {
 
     private let appDetectionService = AppDetectionService()
     private let patchService = PatchService()
-    private let verificationService = PatchVerificationService()
     private let launchService = LaunchService()
-    private let migrationService = MigrationService()
     private let proxyConfigService = ProxyConfigService()
     private let settingsService = AppSettingsService()
-    private let patchedAppHealthService = PatchedAppHealthService()
+    private let clipPatchHealthService = CLIPatchHealthService()
     private let caBundleService = CABundleService()
     private let releaseUpdateService = ReleaseUpdateService()
 
@@ -164,16 +166,18 @@ final class LauncherAppState: ObservableObject {
         let newStatus: AppStatus
         // 免修复目标根本不存在「修复版」这个概念：拿修复版的健康检查去判它，
         // 只会得到「未发现修复版」这种既不是错误、也说不清现在的状态。
-        if !ProxyDeliveryMode.requiresDylibInjection(app: selectedApp, version: app.version) {
-            newStatus = launchService.isOriginalAppRunning() ? .runningOriginal : .readyToLaunch
+        if !ProxyDeliveryMode.isSupported(app: selectedApp, version: app.version) {
+            newStatus = .unsupportedVersion(app.version)
+        } else if !ProxyDeliveryMode.requiresProxyWrapper(app: selectedApp) {
+            newStatus = launchService.isOriginalAppRunning() ? .running : .readyToLaunch
         } else {
-            switch patchedAppHealthService.evaluate(targetVersion: app.version) {
+            switch clipPatchHealthService.evaluate(targetVersion: app.version) {
             case .missing:
-                newStatus = .needsPatch
+                newStatus = .needsWrapper
             case .ready:
-                newStatus = launchService.isPatchedAppRunning() ? .running : .patchedReady
+                newStatus = launchService.isTargetRunning() ? .running : .wrapperReady
             case .outdated:
-                newStatus = .patchedAppOutdated
+                newStatus = .wrapperOutdated
             case .repairRequired(let message):
                 newStatus = .repairRequired(message)
             }
@@ -183,25 +187,33 @@ final class LauncherAppState: ObservableObject {
         status = newStatus
     }
 
-    func launchSpecificApp(_ app: TargetApp) {
+    /// 菜单栏/切换器里的「打开」：CLI 走验证，App 走免修复直启。
+    func openSpecificApp(_ app: TargetApp) {
         selectedApp = app
         refresh()
-        launchPatchedAppOnly()
+        if app.targetType == .cliBinary {
+            verifyCLIInstall()
+        } else {
+            launchUnpatchedWithGateway()
+        }
     }
 
     func patchSpecificApp(_ app: TargetApp) {
         selectedApp = app
         refresh()
-        patchOnly()
+        generateWrapper()
     }
 
     func stopSpecificApp(_ app: TargetApp) {
         selectedApp = app
-        stopPatchedAppOnly()
-        refreshAllAppStatuses()
+        if app.targetType == .cliBinary {
+            stopCLIOnly()
+        } else {
+            stopOriginalApp()
+        }
     }
 
-    func patchOnly() {
+    func generateWrapper() {
         guard !isRunningWorkflow else { return }
         isRunningWorkflow = true
 
@@ -233,7 +245,7 @@ final class LauncherAppState: ObservableObject {
                 return
             }
 
-            await runWorkflow()
+            await runWrapperWorkflow()
         }
     }
 
@@ -259,39 +271,32 @@ final class LauncherAppState: ObservableObject {
         return result
     }
 
-    func launchPatchedAppOnly() {
+    /// CLI 的「验证安装」：跑一次 wrapper 里的真二进制，确认它能起来。
+    func verifyCLIInstall() {
         guard !isRunningWorkflow else { return }
         isRunningWorkflow = true
-
-        let isCLI = selectedApp.targetType == .cliBinary
-        appendLog(isCLI ? "验证 CLI 安装..." : "直接启动已修复的应用...")
+        appendLog("验证 CLI wrapper...")
         status = .launching
 
         Task {
             do {
-                let cliOutput = try await launchService.launchPatchedApp(settings: settingsDraft)
+                let output = try await launchService.verifyCLIWrapper()
                 await MainActor.run {
-                    if isCLI {
-                        if let output = cliOutput, !output.isEmpty {
-                            self.appendLog("\(self.selectedApp.displayName) 版本: \(output)")
-                        }
-                        self.appendLog("验证通过：\(self.selectedApp.displayName) 代理注入已就绪，可在终端使用 \(self.selectedApp.executableName) 命令。")
-                        self.status = .patchedReady
-                    } else {
-                        self.appendLog("启动成功！")
-                        self.status = .running
+                    if !output.isEmpty {
+                        self.appendLog("\(self.selectedApp.displayName) 版本: \(output)")
                     }
+                    self.appendLog("验证通过：终端执行 \(self.selectedApp.executableName) 会自动走网关。")
+                    self.status = .wrapperReady
                     self.isRunningWorkflow = false
-                    // 启动路径会重建合并信任库（ensure），证书状态必须重算
                     self.refreshStatusOnly()
                 }
             } catch {
                 await MainActor.run {
-                    self.appendLog("\(isCLI ? "验证" : "启动")失败: \(error.localizedDescription)")
-                    LauncherLogger.error("Direct launch failed: \(error)")
-                    self.status = .error("\(isCLI ? "验证" : "启动")失败: \(error.localizedDescription)")
+                    self.appendLog("验证失败: \(error.localizedDescription)")
+                    LauncherLogger.error("CLI verify failed: \(error)")
+                    self.status = .error("验证失败: \(error.localizedDescription)")
                     self.isRunningWorkflow = false
-                    self.refreshStatusOnly()   // preservingError: 保留上面的错误详情
+                    self.refreshStatusOnly()
                 }
             }
         }
@@ -311,7 +316,7 @@ final class LauncherAppState: ObservableObject {
                 await MainActor.run {
                     self.appendLog(note)
                     self.appendLog("启动成功！模型映射已生效，目标应用未被修改。")
-                    self.status = .runningOriginal
+                    self.status = .running
                     self.isRunningWorkflow = false
                     self.refreshStatusOnly()
                 }
@@ -336,8 +341,8 @@ final class LauncherAppState: ObservableObject {
         if running != originalAppRunning { originalAppRunning = running }
     }
 
-    /// 关闭免修复直启起来的原件。与 stopPatchedAppOnly 分开：那个只认修复版副本，
-    /// 对原件永远"什么也没关"，用户会以为按钮坏了。
+    /// 关闭免修复直启起来的原件。CLI 的进程终止走 `stopCLIOnly`：
+    /// 两者的判据不同（一个是 bundle 实例，一个是进程），混在一起会互相"什么也没关"。
     func stopOriginalApp() {
         guard !isRunningWorkflow else { return }
         isRunningWorkflow = true
@@ -355,23 +360,24 @@ final class LauncherAppState: ObservableObject {
         }
     }
 
-    func stopPatchedAppOnly() {
+    /// 终止 CLI 进程（终端里还在跑的 agy / codex）。
+    func stopCLIOnly() {
         guard !isRunningWorkflow else { return }
 
         isRunningWorkflow = true
-        appendLog("正在关闭修复版应用...")
+        appendLog("正在终止 CLI 进程...")
 
         Task {
             try? await runBlocking {
-                self.launchService.stopManagedPatchedApp()
+                self.launchService.stopManagedTarget()
             }
 
             let stillRunning = await MainActor.run {
-                self.launchService.isPatchedAppRunning()
+                self.launchService.isTargetRunning()
             }
 
             if stillRunning {
-                let message = "关闭失败：检测到修复版仍在运行"
+                let message = "终止失败：进程仍在运行"
                 await MainActor.run {
                     self.appendLog(message)
                     self.status = .error(message)
@@ -381,7 +387,7 @@ final class LauncherAppState: ObservableObject {
             }
 
             await MainActor.run {
-                self.appendLog("修复版已关闭")
+                self.appendLog("CLI 进程已终止")
                 self.isRunningWorkflow = false
                 self.refreshStatusOnly()
             }
@@ -399,31 +405,6 @@ final class LauncherAppState: ObservableObject {
             if fm.fileExists(atPath: FileSystemPaths.patchLogFile.path) {
                 try fm.removeItem(at: FileSystemPaths.patchLogFile)
                 clearedTargets.append("修复日志")
-            }
-
-            // Clean up dylib per-process log files (antigravity_proxy.{pid}.log)
-            let configDir = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".config/antigravity")
-            if let contents = try? fm.contentsOfDirectory(atPath: configDir.path) {
-                let dylibLogs = contents.filter { $0.hasPrefix("antigravity_proxy.") && $0.hasSuffix(".log") }
-                var removed = 0
-                for file in dylibLogs {
-                    let path = configDir.appendingPathComponent(file).path
-                    // Only remove logs from processes that are no longer running
-                    let pidStr = file
-                        .replacingOccurrences(of: "antigravity_proxy.", with: "")
-                        .replacingOccurrences(of: ".log", with: "")
-                    if let pid = Int32(pidStr), pid > 0 {
-                        if kill(pid, 0) != 0 {
-                            // Process not running, safe to delete
-                            try? fm.removeItem(atPath: path)
-                            removed += 1
-                        }
-                    }
-                }
-                if removed > 0 {
-                    clearedTargets.append("\(removed) 个 dylib 日志文件")
-                }
             }
 
             if clearedTargets.isEmpty {
@@ -452,8 +433,8 @@ final class LauncherAppState: ObservableObject {
                         Task { @MainActor in self.appendLog(msg) }
                     }
 
+                    // 只有 CLI 会留下产物：wrapper 目录 + 符号链接 + 备份二进制。
                     if FileSystemPaths.activeApp.targetType == .cliBinary {
-                        // CLI cleanup: remove patched directory and restore original symlink
                         let cliDir = FileSystemPaths.patchedCLIDir
                         if fm.fileExists(atPath: cliDir.path) {
                             try fm.removeItem(at: cliDir)
@@ -471,13 +452,6 @@ final class LauncherAppState: ObservableObject {
                             }
                             try fm.copyItem(at: URL(fileURLWithPath: backupPath), to: targetPath)
                             report("已还原原始 \(FileSystemPaths.activeApp.displayName) 二进制: \(backupPath)")
-                        }
-                    } else {
-                        if fm.fileExists(atPath: FileSystemPaths.patchedApp.path) {
-                            try fm.removeItem(at: FileSystemPaths.patchedApp)
-                            report("已移除破解 App: \(FileSystemPaths.patchedApp.path)")
-                        } else {
-                            report("未发现破解 App，跳过清理")
                         }
                     }
 
@@ -594,14 +568,6 @@ final class LauncherAppState: ObservableObject {
         do {
             var loadedSettings = try settingsService.load()
 
-            if loadedSettings.googleOAuthClientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                loadedSettings.googleOAuthClientID = OAuthConstants.bundledDefaultClientID
-            }
-
-            if loadedSettings.googleOAuthClientSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                loadedSettings.googleOAuthClientSecret = OAuthConstants.bundledDefaultClientSecret
-            }
-
             if loadedSettings.releaseFeedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 loadedSettings.releaseFeedURL = AppSettings.default.releaseFeedURL
             }
@@ -619,10 +585,6 @@ final class LauncherAppState: ObservableObject {
 
     func saveSettings() {
         do {
-            settingsDraft.googleOAuthClientID = settingsDraft.googleOAuthClientID
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            settingsDraft.googleOAuthClientSecret = settingsDraft.googleOAuthClientSecret
-                .trimmingCharacters(in: .whitespacesAndNewlines)
             try settingsService.save(settingsDraft)
             applyDockIconSetting()
             settingsStatusMessage = "设置已保存"
@@ -799,85 +761,77 @@ final class LauncherAppState: ObservableObject {
             defer { FileSystemPaths.activeApp = previous }
 
             let isInstalled = appDetectionService.detectInstalledTargetApp() != nil
-            let patchedExists: Bool = {
-                if app.targetType == .cliBinary {
-                    return FileManager.default.fileExists(atPath: FileSystemPaths.patchedCLIWrapper.path)
-                }
-                return FileManager.default.fileExists(atPath: FileSystemPaths.patchedApp.path)
-            }()
+            // 唯一还会落盘的产物是 CLI wrapper；App 目标不产生任何文件。
+            let patchedExists = app.targetType == .cliBinary
+                && FileManager.default.fileExists(atPath: FileSystemPaths.patchedCLIWrapper.path)
             let version = ProxyDeliveryMode.installedVersion(of: FileSystemPaths.targetApp)
-            let needsPatch = ProxyDeliveryMode.requiresDylibInjection(app: app, version: version)
+            let needsPatch = ProxyDeliveryMode.requiresProxyWrapper(app: app)
             // 免修复目标跑的是原件，只看修复版会永远显示"未运行"。
-            let isRunning = launchService.isPatchedAppRunning() || launchService.isOriginalAppRunning()
+            let isRunning = launchService.isTargetRunning() || launchService.isOriginalAppRunning()
 
             statuses[app] = MenuBarAppStatus(
                 app: app,
                 isInstalled: isInstalled,
                 isRunning: isRunning,
                 isPatched: patchedExists,
-                needsPatch: needsPatch
+                needsWrapper: needsPatch,
+                isVersionUnsupported: !ProxyDeliveryMode.isSupported(app: app, version: version)
             )
         }
         allAppStatuses = statuses
     }
 
-    private func runWorkflow() async {
+    private func runWrapperWorkflow() async {
         isRunningWorkflow = true
         resetWorkflow()
-        status = .patching
-        appendLog("开始执行修复流程")
+        status = .generating
+        appendLog("开始生成 CLI 代理 wrapper")
 
         do {
             markStep(.detect, as: .running)
             guard let app = appDetectionService.detectInstalledTargetApp() else {
                 markStep(.detect, as: .failed, detail: "未找到 \(selectedApp.defaultPath)")
                 status = .targetAppMissing
-                appendLog("失败: 未检测到原版应用 (\(selectedApp.displayName))")
+                appendLog("失败: 未检测到 \(selectedApp.displayName)")
                 isRunningWorkflow = false
                 return
             }
             appInfo = app
             markStep(.detect, as: .completed, detail: "\(app.version)")
-            appendLog("检测到应用版本: \(app.version)")
+            appendLog("检测到 CLI 版本: \(app.version)")
 
-            markStep(.migration, as: .running)
+            markStep(.wrapper, as: .running)
             try await runBlocking {
-                try self.migrationService.migrateSandboxData()
-            }
-            markStep(.migration, as: .completed)
-            appendLog("数据迁移完成")
-
-            markStep(.patch, as: .running)
-            try await runBlocking {
-                try self.patchService.preparePatchedBundle(onProgress: { message in
+                try self.patchService.prepareProxyWrapper(onProgress: { message in
                     Task { @MainActor in
                         self.appendLog(message)
                     }
                 })
             }
-            markStep(.patch, as: .completed)
-            appendLog("修复包处理完成")
+            markStep(.wrapper, as: .completed)
 
             markStep(.verify, as: .running)
-            try await runBlocking {
-                try self.verificationService.verifyPatchedResult()
+            let health = try await runBlocking { self.clipPatchHealthService.evaluate(targetVersion: app.version) }
+            switch health {
+            case .ready:
+                markStep(.verify, as: .completed, detail: "可执行且版本匹配")
+            case .missing:
+                throw PatchServiceError.runtimeAssetMissing("wrapper 生成后仍然缺失")
+            case .outdated:
+                throw PatchServiceError.runtimeAssetMissing("wrapper 记录的版本与当前 CLI 不一致")
+            case .repairRequired(let message):
+                throw PatchServiceError.rollbackFailed(message)
             }
-            markStep(.verify, as: .completed)
-            appendLog("修复结果验证通过")
 
-            markStep(.launch, as: .completed, detail: "待手动启动")
-            status = .patchedReady
-            appendLog("修复完成，可手动启动修复版")
+            status = .wrapperReady
+            appendLog("wrapper 已就绪：终端执行 \(selectedApp.executableName) 会自动走网关")
         } catch {
             markCurrentRunningStepFailed(with: error.localizedDescription)
-            status = .error("修复失败: \(error.localizedDescription)")
+            status = .error("生成失败: \(error.localizedDescription)")
             appendLog("失败: \(error.localizedDescription)")
-
         }
 
         isRunningWorkflow = false
-        // 修复会重写补丁包与 Info.plist（SSL_CERT_FILE 有无可能变化），必须重算证书状态。
-        // 失败时 preservingError 会让上面的错误详情留在界面上。
         refreshStatusOnly()
     }
 

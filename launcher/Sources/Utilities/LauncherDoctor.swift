@@ -2,9 +2,8 @@ import Foundation
 
 struct LauncherDoctor {
     private let detection = AppDetectionService()
-    private let verifier = PatchVerificationService()
+    private let health = CLIPatchHealthService()
     private let patch = PatchService()
-    private let migration = MigrationService()
     private let launch = LaunchService()
     private let settingsService = AppSettingsService()
 
@@ -12,7 +11,7 @@ struct LauncherDoctor {
         print("=== Antigravity Proxy Launcher Doctor ===")
         print("时间: \(Date())")
         print("目标路径: \(FileSystemPaths.targetApp.path)")
-        print("修复路径: \(FileSystemPaths.patchedApp.path)")
+        print("wrapper 路径: \(FileSystemPaths.patchedCLIWrapper.path)")
 
         guard let app = detection.detectInstalledTargetApp() else {
             let failure = LauncherFailure(code: .targetAppMissing, message: "未检测到原版 App")
@@ -35,34 +34,29 @@ struct LauncherDoctor {
         }
         print("Architectures: \(app.architectures.joined(separator: ", "))")
 
-        let dylibSource = FileSystemPaths.runtimeDylibCandidates.first {
-            FileManager.default.fileExists(atPath: $0.path)
-        }
-        if let dylibSource {
-            print("Dylib 资源: 已找到 (\(dylibSource.path))")
-        } else {
-            print("Dylib 资源: 缺失")
-            let failure = LauncherFailure(code: .runtimeAssetMissing, message: "libAntigravityTun.dylib 缺失")
-            print("错误: \(failure.formatted)")
-            print("建议: 运行 legacy_scripts/compile_without_xcode.sh，或放置到 launcher/Resources、legacy_scripts")
-            return failure.codeValue
-        }
-
-        print("Doctor 检查完成: 可继续执行 GUI 修复流程。")
+        print("Doctor 检查完成。")
         return LauncherErrorCode.success.rawValue
     }
 
 
+    /// `--verify`：只校验 CLI wrapper。
+    ///
+    /// 注意别再写成无条件 `return success`：`--verify` 是 CI 与发布检查用的唯一门闩，
+    /// 一个永远返回成功的实现比没有这个命令更糟。
     func verifyPatchedAppFromCLI() -> Int32 {
-        do {
-            try verifier.verifyPatchedResult()
-            print("patched app 验证通过")
+        let version = AppDetectionService().detectInstalledTargetApp()?.version ?? "unknown"
+        switch health.evaluate(targetVersion: version) {
+        case .ready:
+            print("wrapper 验证通过")
             return LauncherErrorCode.success.rawValue
-        } catch {
-            let failure = LauncherErrorMapper.map(error)
-            print("patched app 验证失败: \(failure.formatted)")
-            return failure.codeValue
+        case .missing:
+            print("wrapper 验证失败: 尚未生成（点「生成 wrapper」）")
+        case .outdated:
+            print("wrapper 验证失败: 记录版本与当前 CLI 不一致，请重新生成")
+        case .repairRequired(let message):
+            print("wrapper 验证失败: \(message)")
         }
+        return LauncherErrorCode.verifyFailed.rawValue
     }
 
     /// 逐个目标（Antigravity / IDE / Gemini / agy）跑一遍健康检查。
@@ -73,7 +67,7 @@ struct LauncherDoctor {
         defer { FileSystemPaths.activeApp = saved }
 
         var failed: [String] = []
-        let health = PatchedAppHealthService()
+        let health = CLIPatchHealthService()
 
         for app in TargetApp.allCases {
             FileSystemPaths.activeApp = app
@@ -87,7 +81,7 @@ struct LauncherDoctor {
             let verdict: String
             // 免修复目标没有「修复版」这一步：它装好且版本够新就算通过，
             // 拿 missing 判它会把正常环境报成失败。
-            if !ProxyDeliveryMode.requiresDylibInjection(app: app, version: version) {
+            if !ProxyDeliveryMode.requiresProxyWrapper(app: app) {
                 let name = app.rawValue.padding(toLength: 16, withPad: " ", startingAt: 0)
                 print("\(name) v\(version.padding(toLength: 18, withPad: " ", startingAt: 0)) 免修复直启 (ready, no patch needed)")
                 continue
@@ -150,6 +144,7 @@ struct LauncherDoctor {
         dispatchMain()
     }
 
+    /// CLI 的 `--patch` 全流程：3.0.0 里只剩「给 CLI 生成代理 wrapper」。
     func patchAndLaunchFromCLI() -> Int32 {
         print("=== Antigravity Proxy Launcher CLI Patch Workflow ===")
 
@@ -160,24 +155,25 @@ struct LauncherDoctor {
         }
 
         do {
-            print("[1/4] 迁移数据")
-            try migration.migrateSandboxData()
-
-            print("[2/4] 执行 patch")
-            try patch.preparePatchedBundle(onProgress: { message in
+            print("[1/2] 生成代理 wrapper")
+            try patch.prepareProxyWrapper(onProgress: { message in
                 print("  - \(message)")
             })
 
-            print("[3/4] 验证 patch")
-            try verifier.verifyPatchedResult()
-
-            print("[4/4] 启动修复版")
-            let _ = try runAsyncBlocking {
-                let settings = try? settingsService.load()
-                try await launch.launchPatchedApp(settings: settings)
+            print("[2/2] 验证 wrapper")
+            let version = AppDetectionService().detectInstalledTargetApp()?.version ?? "unknown"
+            switch health.evaluate(targetVersion: version) {
+            case .ready:
+                print("CLI wrapper 就绪")
+            case .missing:
+                throw PatchServiceError.runtimeAssetMissing("wrapper 未生成")
+            case .outdated:
+                throw PatchServiceError.runtimeAssetMissing("wrapper 记录的版本与当前 CLI 不一致")
+            case .repairRequired(let message):
+                throw PatchServiceError.rollbackFailed(message)
             }
 
-            print("CLI 全流程执行成功")
+            print("完成：终端执行 \(FileSystemPaths.activeApp.executableName) 将自动走网关")
             return LauncherErrorCode.success.rawValue
         } catch {
             let failure = LauncherErrorMapper.map(error)

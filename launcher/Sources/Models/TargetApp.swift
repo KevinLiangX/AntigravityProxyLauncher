@@ -74,29 +74,9 @@ enum TargetApp: String, Codable, CaseIterable, Identifiable {
         }
     }
 
-    /// 是否通过代理环境变量把流量导到 MITM 网关（进而需要 `SSL_CERT_FILE`）。
-    ///
-    /// 这是"补丁里该不该出现 SSL_CERT_FILE"的**唯一**判据，PatchService 与证书状态
-    /// 判定必须共用它，否则会出现「状态说没注入、其实这个目标本来就不注入」的误报
-    /// （历史反例：Gemini 目标走 dylib 内联拦截、从不经过 18081，现已整体移除）。
-    var injectsProxyEnvironment: Bool {
-        switch self {
-        case .antigravity, .antigravityIDE:
-            // Electron 拉起的 Go 组件（language_server / 内置 agy）注入不进去，只认环境变量
-            return true
-        case .agy, .codex:
-            // CLI wrapper 里带条件 export
-            return true
-        }
-    }
-
+    /// wrapper 的文件名（只有 CLI 会用到；App 目标不落盘）。
     var patchedName: String {
-        switch self {
-        case .antigravity: return "Antigravity_Unlocked.app"
-        case .antigravityIDE: return "Antigravity IDE_Unlocked.app"
-        case .agy: return "agy"
-        case .codex: return "codex"
-        }
+        executableName
     }
 
     var launchArguments: [String] {

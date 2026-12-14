@@ -52,15 +52,6 @@ enum LauncherErrorMapper {
             }
         }
 
-        if let verification = error as? PatchVerificationError {
-            switch verification {
-            case .codeSignVerifyFailed(_):
-                return .init(code: .codeSignVerifyFailed, message: verification.localizedDescription)
-            default:
-                return .init(code: .verifyFailed, message: verification.localizedDescription)
-            }
-        }
-
 
         if let command = error as? CommandRunnerError {
             return .init(code: .commandExecutionFailed, message: String(describing: command))

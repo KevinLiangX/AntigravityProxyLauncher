@@ -1,27 +1,23 @@
 import Foundation
 
-/// 目标应用接入本地网关的方式，取决于它「认不认环境变量」。
+/// 目标接入本地网关的方式。
 ///
-/// 3.0.0 起默认走 `ProxyDeliveryMode.environmentOnly`：只在启动瞬间/Info.plist 里
-/// 给进程一份 `HTTPS_PROXY`，不碰磁盘、不碰签名、不需要 root。只有下面三类目标
-/// 仍然必须靠 dylib 注入：
+/// 3.0.0 只有两条路：
 ///
-///   - Gemini：Network.framework 内建连接，`connect()` 拦不到，需要 root SNI 分流器
-///   - CLI（`agy` / `codex`）：没有 `LSEnvironment` 概念，只能由 wrapper export
-///   - Antigravity **< 2.39**：那些版本的 Go 组件不读环境变量代理
+///   - **App（Antigravity / IDE）**：启动瞬间注入，不落盘、不签名、不要 root。
+///     Antigravity 给环境变量（Go 组件按 环境变量 → scutil → 直连 解析代理）；
+///     IDE 是 VS Code 分支，写它自己的 `http.proxy`。
+///   - **CLI（agy / codex）**：Go 程序只读 `ProxyFromEnvironment`，连系统代理都不看，
+///     唯一能塞环境变量的时机就是它被调用的瞬间 —— 由 wrapper export。
 ///
-/// 反例（不需要 dylib）：Antigravity IDE —— 它走 VS Code 的 `http.proxy` 设置。
-///
-/// 判据集中在这里，避免 UI 与 PatchService 各写一份版本比较而漂移。
+/// 没有任何目标再需要 dylib 注入：Gemini 已移除，`< 2.39` 的 Antigravity 直接判为
+/// 不支持（环境变量语义在那些版本里不存在，注入是唯一的退路，而那条退路不值得维护）。
 enum ProxyDeliveryMode {
-    /// 从哪个版本开始，Go 的 language_server 会按 环境变量 → scutil → 直连 解析代理。
-    ///
-    /// 只对 **Antigravity / Antigravity IDE（主 App 线）** 有效。另一条产品线的编号是
-    /// 独立体系（IDE 当前 2.10.0），拿这张表去套会把 2.10 误判成「低于 2.39、必须修复」。
+    /// Antigravity 自哪个版本起 Go 组件会读环境变量代理。
+    /// 低于此版本：不支持，提示升级。
     static let environmentOnlyMinVersion = (major: 2, minor: 39)
 
-    /// Antigravity IDE（VS Code 分支）自哪个版本起验证过 `http.proxy` 可接管模型请求。
-    /// 更早的构建没有实机验证，按「需要修复」处理，留 dylib 这条退路。
+    /// Antigravity IDE（VS Code 分支）自哪个版本起验证过 `http.proxy` 能接管模型请求。
     static let ideProxySettingsMinVersion = (major: 2, minor: 10)
 
     /// "2.40.0" → (2, 40)；无法解析时返回 nil。
@@ -44,40 +40,32 @@ enum ProxyDeliveryMode {
         return dict["CFBundleShortVersionString"] as? String
     }
 
-    /// 该目标是否必须「修复」（dylib 注入）才能接上网关。
+    /// 该目标的版本能不能被我们接管。
     ///
-    /// 传 version 时以调用方已探测到的版本为准（UI 用 appInfo.version，避免重复读盘）；
-    /// 传 nil 则自行从 targetApp 的 Info.plist 读。
-    static func requiresDylibInjection(app: TargetApp, version: String? = nil) -> Bool {
+    /// 判为 false 时 UI 只能劝用户升级 —— 3.0.0 不再提供 dylib 兜底。
+    static func isSupported(app: TargetApp, version: String? = nil) -> Bool {
         switch app.targetType {
         case .cliBinary:
-            // CLI 只能靠 wrapper 里 export 环境变量。
             return true
         case .appBundle:
-            switch app {
-            case .antigravityIDE:
-                // IDE 是 VS Code 分支：模型请求走 Electron/Chromium 网络栈，
-                // 不读 HTTPS_PROXY（实测无效），但认 VS Code 的 http.proxy 设置
-                // （session.setProxy，VS Code 1.30 起就有）。因此它既不需要 dylib，
-                // 也不需要环境变量，改的是 settings.json（见 IDEProxySettingsService）。
-                //
-                // 但「认不认」这件事只在验证过的版本上成立：给不出可信结论时保留修复入口，
-                // 让用户有退路，而不是点了启动发现 IDE 静默地走直连。
-                let ideVersion = version ?? installedVersion(of: FileSystemPaths.targetApp)
-                guard let ideVersion,
-                      let parsed = majorMinor(ideVersion) else { return true }
-                let minimum = ideProxySettingsMinVersion
-                return (parsed.major, parsed.minor) < (minimum.major, minimum.minor)
-            case .antigravity:
-                let resolved = version ?? installedVersion(of: FileSystemPaths.targetApp)
-                guard let resolved else {
-                    // 读不到版本时按「需要注入」处理：宁可多修一次，也不让用户点启动后静默失败。
-                    return true
-                }
-                return !supportsEnvironmentOnly(resolved)
-            case .agy, .codex:
+            let resolved = version ?? installedVersion(of: FileSystemPaths.targetApp)
+            guard let resolved, let parsed = majorMinor(resolved) else {
+                // 读不到版本不等于不支持：给一次启动机会，让网关日志去证明有没有流量。
                 return true
             }
+            switch app {
+            case .antigravityIDE:
+                let minimum = ideProxySettingsMinVersion
+                return (parsed.major, parsed.minor) >= (minimum.major, minimum.minor)
+            default:
+                let minimum = environmentOnlyMinVersion
+                return (parsed.major, parsed.minor) >= (minimum.major, minimum.minor)
+            }
         }
+    }
+
+    /// 该目标是否需要「生成 wrapper」（唯一还存在的修复形态）。
+    static func requiresProxyWrapper(app: TargetApp) -> Bool {
+        app.targetType == .cliBinary
     }
 }

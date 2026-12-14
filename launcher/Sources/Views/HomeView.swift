@@ -289,7 +289,6 @@ private struct HealthPill: View {
 
 private struct OverviewView: View {
     @EnvironmentObject private var appState: LauncherAppState
-    @EnvironmentObject private var authViewModel: AuthViewModel
 
     @State private var showCleanEnvironmentConfirm = false
     @State private var showClearLogsConfirm = false
@@ -311,24 +310,24 @@ private struct OverviewView: View {
 
     private var statusColor: Color {
         switch appState.status {
-        case .running, .runningOriginal, .patchedReady, .readyToLaunch:
+        case .running, .wrapperReady, .readyToLaunch:
             return .green
-        case .patching, .launching, .cleaning:
+        case .generating, .launching, .cleaning:
             return .blue
-        case .needsPatch, .patchedAppOutdated:
+        case .needsWrapper, .wrapperOutdated, .unsupportedVersion:
             return .orange
-        case .targetAppMissing, .targetAppUnsupportedVersion, .error, .repairRequired:
+        case .targetAppMissing, .error, .repairRequired:
             return .red
         }
     }
 
     private var statusSymbol: String {
         switch appState.status {
-        case .running, .runningOriginal:
+        case .running:
             return "checkmark.circle.fill"
-        case .patchedReady:
+        case .wrapperReady:
             return "bolt.badge.clock.fill"
-        case .patching, .launching, .cleaning:
+        case .generating, .launching, .cleaning:
             return "arrow.triangle.2.circlepath"
         case .error, .repairRequired:
             return "exclamationmark.triangle.fill"
@@ -339,7 +338,7 @@ private struct OverviewView: View {
 
     private var isStatusPulsing: Bool {
         switch appState.status {
-        case .patching, .launching, .cleaning: return true
+        case .generating, .launching, .cleaning: return true
         default: return false
         }
     }
@@ -487,7 +486,8 @@ private struct OverviewView: View {
         guard let status else { return Color.secondary.opacity(0.35) }
         if status.isRunning { return .green }
         if !status.isInstalled { return Color.secondary.opacity(0.35) }
-        if !status.needsPatch { return .teal }
+        if status.isVersionUnsupported { return .orange }
+        if !status.needsWrapper { return .teal }
         if status.isPatched { return .blue }
         return .orange
     }
@@ -600,14 +600,18 @@ private struct OverviewView: View {
                             mono: true,
                             action: app.appPath.hasPrefix("/") ? { revealInFinder(app.appPath) } : nil
                         )
-                        let patchedExists = FileManager.default.fileExists(atPath: FileSystemPaths.patchedApp.path)
-                        HeroMetaRow(
-                            label: "解锁版",
-                            value: patchedExists ? FileSystemPaths.patchedApp.path : "(未生成 / 已清理)",
-                            mono: true,
-                            secondary: !patchedExists,
-                            action: patchedExists ? { revealInFinder(FileSystemPaths.patchedApp.path) } : nil
-                        )
+                        if appState.selectedApp.targetType == .cliBinary {
+                            let wrapperExists = FileManager.default.fileExists(
+                                atPath: FileSystemPaths.patchedCLIWrapper.path
+                            )
+                            HeroMetaRow(
+                                label: "代理 wrapper",
+                                value: wrapperExists ? FileSystemPaths.patchedCLIWrapper.path : "(未生成)",
+                                mono: true,
+                                secondary: !wrapperExists,
+                                action: wrapperExists ? { revealInFinder(FileSystemPaths.patchedCLIWrapper.path) } : nil
+                            )
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
@@ -645,13 +649,13 @@ private struct OverviewView: View {
 
             if let ca = appState.caBundleStatus, ca.needsAttention {
                 InlineBannerView(
-                    style: ca.severity == .needsRepair ? .danger : .warning,
+                    style: .warning,
                     message: ca.summary
                 ) {
                     switch ca.severity {
-                    case .needsRepair, .injectionMissing:
-                        Button(ca.severity == .needsRepair ? "立即重新修复" : "重新修复") {
-                            appState.patchOnly()
+                    case .injectionMissing:
+                        Button("重新生成 wrapper") {
+                            appState.generateWrapper()
                         }
                         .secondaryActionStyle()
                         .disabled(appState.isRunningWorkflow || !proxyConnected)
@@ -701,16 +705,16 @@ private struct OverviewView: View {
                     // CLI：wrapper 注入是唯一通道，保持「先修复再验证」。
                     if appState.status == .running {
                         Button {
-                            appState.stopPatchedAppOnly()
+                            appState.stopCLIOnly()
                         } label: {
                             ButtonLabel(icon: "stop.circle", text: "终止进程")
                                 .frame(maxWidth: .infinity)
                         }
                         .dangerActionStyle()
                         .disabled(appState.isRunningWorkflow)
-                    } else if appState.status == .patchedReady {
+                    } else if appState.status == .wrapperReady {
                         Button {
-                            appState.launchPatchedAppOnly()
+                            appState.verifyCLIInstall()
                         } label: {
                             ButtonLabel(icon: "play.circle.fill", text: "验证安装")
                                 .frame(maxWidth: .infinity)
@@ -718,12 +722,22 @@ private struct OverviewView: View {
                         .successActionStyle()
                         .disabled(appState.isRunningWorkflow)
                     }
-                    patchedAppButton(label: "修复应用", disabled: appState.isRunningWorkflow || !proxyConnected)
+                    generateWrapperButton(label: "生成 wrapper", disabled: appState.isRunningWorkflow || !proxyConnected)
                     cleanEnvironmentButton
-                } else if !needsPatch {
-                    // 免修复目标（≥2.39 的 Antigravity、以及 IDE）：启动/关闭都针对原件，
-                    // 不产生修复产物，所以这里既没有「修复」也没有「清理环境」——
-                    // 摆出来只会让用户以为必须先修一遍。
+                } else if !isVersionSupported {
+                    // 版本低于门槛：3.0.0 不再提供 dylib 兜底，只能劝升级。
+                    Label("当前版本过低，请先升级", systemImage: "arrow.up.circle")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.orange)
+                        .labelStyle(.titleAndIcon)
+
+                    Text(unsupportedVersionExplanation)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    // App 目标只有一条路：免修复直启。启动/关闭都针对原件，
+                    // 不产生任何修复产物，所以这里没有「修复」，也没有「清理环境」。
                     if appState.originalAppRunning {
                         Button {
                             appState.stopOriginalApp()
@@ -733,7 +747,7 @@ private struct OverviewView: View {
                         }
                         .dangerActionStyle()
                         .disabled(appState.isRunningWorkflow)
-                        .help("关闭当前运行的原件（免修复直启起的就是它）")
+                        .help("关闭当前运行的实例（免修复直启起的就是它）")
                     } else {
                         Button {
                             appState.launchUnpatchedWithGateway()
@@ -748,8 +762,7 @@ private struct OverviewView: View {
 
                     repairNotNeededHint
 
-                    // 免修复目标不产生修复产物，所以平时不摆「清理环境」；
-                    // 但 2.x 留下的修复副本可能还在盘上，只有它真的存在时才露出入口。
+                    // 2.x 留下的修复副本可能还在盘上：只在它真的存在时才给清理入口。
                     if appState.allAppStatuses[appState.selectedApp]?.isPatched == true {
                         cleanEnvironmentButton
                     }
@@ -759,35 +772,6 @@ private struct OverviewView: View {
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .labelStyle(.titleAndIcon)
-                } else {
-                    // 需要 dylib 注入的目标（<2.39）：只有修复版这条路。
-                    if appState.status == .running {
-                        Button {
-                            appState.stopPatchedAppOnly()
-                        } label: {
-                            ButtonLabel(icon: "stop.circle", text: "关闭应用")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .dangerActionStyle()
-                        .disabled(appState.isRunningWorkflow)
-                    } else if appState.status == .patchedReady {
-                        Button {
-                            appState.launchPatchedAppOnly()
-                        } label: {
-                            ButtonLabel(icon: "play.circle.fill", text: "启动修复版")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .successActionStyle()
-                        .disabled(appState.isRunningWorkflow)
-                    }
-
-                    patchedAppButton(label: "修复应用", disabled: appState.isRunningWorkflow || !proxyConnected)
-                    cleanEnvironmentButton
-
-                    Text("该版本不读环境变量代理，必须先修复才能接入网关。")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
             } else {
                 Text("安装目标应用后，这里会出现一键修复与启动入口。")
@@ -851,7 +835,6 @@ private struct OverviewView: View {
         switch ca.severity {
         case .ok: return .green
         case .missing, .notInjected, .injectionMissing: return .orange
-        case .needsRepair: return .red
         }
     }
 
@@ -1120,20 +1103,20 @@ private struct OverviewView: View {
             if appState.selectedApp.targetType == .cliBinary {
                 Text("将删除当前 \(appState.selectedApp.displayName) 的修复目录及符号链接，并还原原始二进制文件（如有备份）。")
             } else {
-                Text("将删除当前 \(appState.selectedApp.displayName) 的解锁版应用及相关配置文件。")
+                Text("将删除当前 \(appState.selectedApp.displayName) 的本地配置与元数据（不触碰应用本体）。")
             }
         }
     }
 
-    /// 当前目标是否需要「修复」才能接上网关（判据见 ProxyDeliveryMode）。
+    /// 当前目标是否需要「生成 wrapper」（3.0.0 只剩 CLI 需要）。
     private var needsPatch: Bool {
-        // 版本必须从「当前选中目标」的包里现读，不能借 appInfo ——
-        // 切换目标的那一帧里 appInfo 还是上一个应用的版本，拿它判定会让
-        // <2.39 的目标（IDE 2.10）瞬间满足注入条件，冒出「修复应用」再消失。
-        ProxyDeliveryMode.requiresDylibInjection(
-            app: appState.selectedApp,
-            version: ProxyDeliveryMode.installedVersion(of: FileSystemPaths.targetApp)
-        )
+        ProxyDeliveryMode.requiresProxyWrapper(app: appState.selectedApp)
+    }
+
+    /// 当前目标的版本是否还在支持范围内。判 false 时只能劝升级 ——
+    /// 3.0.0 不再提供 dylib 兜底。
+    private var isVersionSupported: Bool {
+        ProxyDeliveryMode.isSupported(app: appState.selectedApp)
     }
 
     /// appInfo 是否已经描述「当前选中的目标」。
@@ -1149,6 +1132,15 @@ private struct OverviewView: View {
         case .cliBinary:
             return true
         }
+    }
+
+    /// 版本低于门槛时的说明：讲清"能不能升"和"为什么我们不管了"。
+    private var unsupportedVersionExplanation: String {
+        let version = appState.appInfo?.version ?? "未知"
+        if appState.selectedApp == .antigravityIDE {
+            return "当前 IDE 版本 \(version)：`http.proxy` 接管只在 2.10 及以上验证过。升级到 2.10+ 后点「启动应用」即可，不需要任何修复。"
+        }
+        return "当前版本 \(version)：Antigravity 从 2.39 起 Go 组件才会读环境变量代理。3.0.0 不再提供 dylib 注入兜底，请升级到 2.39+ 后再启动。"
     }
 
     /// 不同目标「为什么不需要修复」的原因不一样，说错了比不说更误导。
@@ -1186,9 +1178,9 @@ private struct OverviewView: View {
         )
     }
 
-    private func patchedAppButton(label: String, disabled: Bool) -> some View {
+    private func generateWrapperButton(label: String, disabled: Bool) -> some View {
         Button {
-            appState.patchOnly()
+            appState.generateWrapper()
         } label: {
             ButtonLabel(icon: "wrench", text: label)
                 .frame(maxWidth: .infinity)

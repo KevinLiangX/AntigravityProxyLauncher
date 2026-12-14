@@ -5,7 +5,6 @@ import Darwin
 @main
 struct AntigravityProxyLauncherApp: App {
     @StateObject private var appState = LauncherAppState()
-    @StateObject private var authViewModel = AuthViewModel()
 
     init() {
         do {
@@ -72,7 +71,6 @@ struct AntigravityProxyLauncherApp: App {
                         .environmentObject(appState)
                 }
                 .environmentObject(appState)
-                .environmentObject(authViewModel)
                 .frame(minWidth: 900, minHeight: 600)
                 .sheet(isPresented: Binding(
                     get: { !appState.isActivated },
@@ -87,7 +85,6 @@ struct AntigravityProxyLauncherApp: App {
         MenuBarExtra {
             menuBarContent
                 .environmentObject(appState)
-                .environmentObject(authViewModel)
         } label: {
             menuBarIcon
         }
@@ -116,7 +113,8 @@ struct AntigravityProxyLauncherApp: App {
             ForEach(visibleMenuBarApps) { app in
                 let status = appState.allAppStatuses[app]
                     ?? MenuBarAppStatus(app: app, isInstalled: false, isRunning: false, isPatched: false,
-                                        needsPatch: ProxyDeliveryMode.requiresDylibInjection(app: app))
+                                        needsWrapper: ProxyDeliveryMode.requiresProxyWrapper(app: app),
+                                        isVersionUnsupported: false)
 
                 Menu {
                     if status.isRunning {
@@ -126,18 +124,18 @@ struct AntigravityProxyLauncherApp: App {
                             Label("关闭", systemImage: "stop.circle")
                         }
                     }
-                    if status.isPatched && !status.isRunning {
+                    if !status.isRunning {
                         Button {
-                            appState.launchSpecificApp(app)
+                            appState.openSpecificApp(app)
                         } label: {
-                            Label("启动", systemImage: "play.circle")
+                            Label(app.targetType == .cliBinary ? "验证 wrapper" : "启动", systemImage: "play.circle")
                         }
                     }
-                    if status.isInstalled {
+                    if status.isInstalled, app.targetType == .cliBinary {
                         Button {
                             appState.patchSpecificApp(app)
                         } label: {
-                            Label("修复", systemImage: "wrench")
+                            Label("生成 wrapper", systemImage: "wrench")
                         }
                     }
                 } label: {

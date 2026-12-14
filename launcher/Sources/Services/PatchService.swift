@@ -5,7 +5,6 @@ enum PatchServiceError: Error {
     case targetAppMissing
     case copyFailed
     case runtimeAssetMissing(String)
-    case plistWriteFailed
     case rollbackFailed(String)
 }
 
@@ -15,20 +14,27 @@ extension PatchServiceError: LocalizedError {
         case .targetAppMissing:
             return "未找到 \(FileSystemPaths.targetApp.path)"
         case .copyFailed:
-            return "复制目标 App 失败"
+            return "复制原始二进制失败"
         case .runtimeAssetMissing(let name):
             return "缺少运行时资源: \(name)"
-        case .plistWriteFailed:
-            return "写入 Info.plist 失败"
         case .rollbackFailed(let message):
-            return "修复失败且回滚失败: \(message)"
+            return "生成失败且回滚失败: \(message)"
         }
     }
 }
 
+/// 只做一件事：给 CLI 装一个代理 wrapper。
+///
+/// 3.0.0 里两个 Electron 目标都靠「启动时注入」接入网关（环境变量 / `http.proxy`），
+/// 不落盘、不注入 dylib、不重签名，所以这里不再有 App Bundle 分支。
+///
+/// CLI 之所以还需要 wrapper：`agy` 是 Go 程序，只读 `ProxyFromEnvironment`，
+/// 既不看系统代理（无 `scutil` 符号），也不接受我们改写它的启动方式 ——
+/// 唯一能塞给它环境变量的地方就是它自己被调用的那一刻。
+/// 因为只写环境变量，wrapper 里不再需要 DYLD_INSERT_LIBRARIES / codesign /
+/// entitlements：官方更新覆盖二进制也不会让代理"静默失效"，最多是 wrapper 被覆盖。
 final class PatchService {
     private let detection = AppDetectionService()
-    private let signingService = SigningService()
 
     private func report(_ message: String, onProgress: ((String) -> Void)?) {
         onProgress?(message)
@@ -39,200 +45,132 @@ final class PatchService {
         detection.detectInstalledTargetApp()
     }
 
-    func preparePatchedBundle(onProgress: ((String) -> Void)? = nil) throws {
-        guard detectInstalledTargetApp() != nil else {
-            throw PatchServiceError.targetAppMissing
-        }
+    // MARK: - CLI wrapper
 
-        if FileSystemPaths.activeApp.targetType == .cliBinary {
-            try preparePatchedCLI(onProgress: onProgress)
-            return
-        }
-
+    func prepareProxyWrapper(onProgress: ((String) -> Void)? = nil) throws {
         PatchLogWriter.beginSession()
 
-        let fm = FileManager.default
-        let destination = FileSystemPaths.patchedApp
-        let destinationParent = destination.deletingLastPathComponent()
-
-        report("创建目标目录: \(destinationParent.path)", onProgress: onProgress)
-        try fm.createDirectory(at: destinationParent, withIntermediateDirectories: true)
-
-        if fm.fileExists(atPath: destination.path) {
-            report("清理旧修复包: \(destination.path)", onProgress: onProgress)
-            try fm.removeItem(at: destination)
+        guard FileSystemPaths.activeApp.targetType == .cliBinary else {
+            throw PatchServiceError.runtimeAssetMissing("仅 CLI 目标需要 wrapper")
         }
-
-        do {
-            do {
-                report("复制原版应用到: \(destination.path)", onProgress: onProgress)
-                try fm.copyItem(at: FileSystemPaths.targetApp, to: destination)
-            } catch {
-                throw PatchServiceError.copyFailed
-            }
-
-            report("清理扩展属性 xattr", onProgress: onProgress)
-            try clearExtendedAttributes()
-            report("嵌入运行时资源", onProgress: onProgress)
-            try embedRuntimeAssets()
-            report("写入 Info.plist", onProgress: onProgress)
-            try rewriteInfoPlist()
-            report("签名前 preflight 检查", onProgress: onProgress)
-            try signingService.preflight()
-            report("执行 inside-out 重签名", onProgress: onProgress)
-            try resignBundle(onProgress: onProgress)
-            // 元数据要在签名之后写：codesign 会改写 dylib 内容，签名前记录的校验值
-            // 与最终文件永远对不上，健康检查就会一直报「需要修复」。
-            report("写入 patch 元数据", onProgress: onProgress)
-            try persistPatchMetadata()
-            
-            // 修复完成后自动清理隔离属性，避免 Gatekeeper 提示
-            report("清理修复包隔离属性 (xattr)", onProgress: onProgress)
-            try clearExtendedAttributesAfterSigning()
-
-            if prefersEnvironmentOnlyRouting {
-                // ≥2.39 目标：Go 组件读环境变量即可进网关，FakeIP 与 SNI 分流器都不再需要。
-                // 保留这套能力但默认不启用，避免 198.18.0.0/15 与 mihomo fake-ip 段冲突。
-                report("环境变量模式：跳过 FakeIP 隧道与 SNI 分流器", onProgress: onProgress)
-            } else {
-                // 注意：这里只确保 FakeIP 开启，绝不清理排除名单。
-                report("确认 FakeIP 隧道配置", onProgress: onProgress)
-                try? FakeIPBypassService.applyForTunnelApps()
-            }
-        } catch {
-            report("检测到失败，执行自动回滚", onProgress: onProgress)
-            do {
-                try rollbackPatchedBundleIfNeeded()
-                report("回滚完成", onProgress: onProgress)
-            } catch {
-                throw PatchServiceError.rollbackFailed(error.localizedDescription)
-            }
-            throw error
-        }
-    }
-
-    // MARK: - CLI patching
-
-    private func preparePatchedCLI(onProgress: ((String) -> Void)? = nil) throws {
-        PatchLogWriter.beginSession()
 
         let fm = FileManager.default
         let cliDir = FileSystemPaths.patchedCLIDir
         let realBinary = FileSystemPaths.patchedCLIRealBinary
         let wrapper = FileSystemPaths.patchedCLIWrapper
-        let dylibDest = FileSystemPaths.patchedCLIDylib
-        let entitlementsDest = FileSystemPaths.patchedCLIEntitlements
         let userSymlink = FileSystemPaths.targetApp
         let backupPath = userSymlink.path + ".original"
-        var symlinkReplaced = false
         var wrapperCreated = false
+        var symlinkReplaced = false
 
-        // Rollback helper: restore the user-facing symlink from .original backup
         func rollbackCLI() {
-            report("CLI 修复失败，正在回滚...", onProgress: onProgress)
+            report("wrapper 生成失败，正在回滚...", onProgress: onProgress)
             if wrapperCreated, fm.fileExists(atPath: wrapper.path) {
                 try? fm.removeItem(at: wrapper)
             }
             if symlinkReplaced {
-                if fm.fileExists(atPath: userSymlink.path) || ((try? userSymlink.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) ?? false) {
+                if fm.fileExists(atPath: userSymlink.path)
+                    || ((try? userSymlink.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) ?? false) {
                     try? fm.removeItem(at: userSymlink)
                 }
-                if fm.fileExists(atPath: backupPath) && fm.isExecutableFile(atPath: backupPath) {
+                if fm.fileExists(atPath: backupPath), fm.isExecutableFile(atPath: backupPath) {
                     try? fm.copyItem(at: URL(fileURLWithPath: backupPath), to: userSymlink)
                     report("已还原 \(FileSystemPaths.activeApp.displayName) 原始二进制", onProgress: onProgress)
                 } else {
                     report("⚠️ 无法还原原始二进制，请手动恢复 \(backupPath) -> \(userSymlink.path)", onProgress: onProgress)
                 }
             }
-            // Clean up partial CLI directory but keep .original backup
             if fm.fileExists(atPath: cliDir.path) {
                 try? fm.removeItem(at: cliDir)
             }
         }
 
         do {
-            // Resolve the real source binary, regardless of symlink state.
-            // The user-facing path may already be a symlink from a previous patch.
+            // 找"真二进制"：用户可见路径可能已经是上次生成的符号链接。
             let resolvedSource: URL = {
                 let isSymlink = (try? userSymlink.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) ?? false
                 if isSymlink {
                     let target = userSymlink.resolvingSymlinksInPath()
-                    // If it points to our own wrapper, look for a backup or the real binary
                     if target.path == wrapper.path {
-                        let backup = URL(fileURLWithPath: userSymlink.path + ".original")
-                        if fm.fileExists(atPath: backup.path) && fm.isExecutableFile(atPath: backup.path) {
+                        let backup = URL(fileURLWithPath: backupPath)
+                        if fm.fileExists(atPath: backup.path), fm.isExecutableFile(atPath: backup.path) {
                             return backup
                         }
                     }
-                    // Follow the symlink to the actual file
-                    if fm.fileExists(atPath: target.path) && fm.isExecutableFile(atPath: target.path) {
+                    if fm.fileExists(atPath: target.path), fm.isExecutableFile(atPath: target.path) {
                         return target
                     }
+                }
+                let backup = URL(fileURLWithPath: backupPath)
+                // 官方更新把符号链接换成了普通文件时，真二进制就是它本身。
+                if fm.fileExists(atPath: userSymlink.path), fm.isExecutableFile(atPath: userSymlink.path) {
+                    return userSymlink
+                }
+                if fm.fileExists(atPath: backup.path), fm.isExecutableFile(atPath: backup.path) {
+                    return backup
                 }
                 return userSymlink
             }()
 
             guard fm.isExecutableFile(atPath: resolvedSource.path) else {
-                throw PatchServiceError.runtimeAssetMissing("\(FileSystemPaths.activeApp.displayName) 原始二进制不可执行: \(resolvedSource.path)")
+                throw PatchServiceError.runtimeAssetMissing(
+                    "\(FileSystemPaths.activeApp.displayName) 原始二进制不可执行: \(resolvedSource.path)"
+                )
             }
 
-            // Capture version now — before we change the symlink and dylib injection kicks in
             let capturedVersion = detectInstalledTargetApp()?.version ?? "unknown"
 
-            // 1. Create directory
-            report("创建 CLI 修复目录: \(cliDir.path)", onProgress: onProgress)
+            report("创建 wrapper 目录: \(cliDir.path)", onProgress: onProgress)
             try fm.createDirectory(at: cliDir, withIntermediateDirectories: true)
 
-            // 2. Copy original binary (from resolved real source, not symlink)
-            report("复制 \(FileSystemPaths.activeApp.displayName) 二进制到 \(realBinary.path)", onProgress: onProgress)
-            if fm.fileExists(atPath: realBinary.path) {
-                let isExistingSymlink = (try? realBinary.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) ?? false
-                let isExistingRealBinary = !isExistingSymlink
-                // If the existing real binary exists, reuse it
-                if isExistingRealBinary && fm.isExecutableFile(atPath: realBinary.path) {
-                    report("\(realBinary.lastPathComponent) 已存在，跳过复制", onProgress: onProgress)
+            report("准备真二进制: \(realBinary.path)", onProgress: onProgress)
+            if resolvedSource.path != realBinary.path {
+                // 「已存在就复用」是个陷阱：官方更新会把用户可见路径换成一个**更新的**
+                // 普通文件，而我们的 agy-real 还是旧版。直接复用等于把用户悄悄降级。
+                // 所以拿修改时间做判据：源比我们的副本新，就换成源的。
+                let sourceDate = (try? resolvedSource.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let copyDate = (try? realBinary.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let needsRefresh = !fm.isExecutableFile(atPath: realBinary.path) || sourceDate > copyDate
+                if needsRefresh {
+                    report("复制真二进制: \(resolvedSource.path) → \(realBinary.lastPathComponent)", onProgress: onProgress)
+                    if fm.fileExists(atPath: realBinary.path) {
+                        try fm.removeItem(at: realBinary)
+                    }
+                    try fm.copyItem(at: resolvedSource, to: realBinary)
                 } else {
-                    try fm.removeItem(at: realBinary)
+                    report("\(realBinary.lastPathComponent) 已是最新，复用", onProgress: onProgress)
                 }
             }
-            if !fm.fileExists(atPath: realBinary.path) {
-                try fm.copyItem(at: resolvedSource, to: realBinary)
+
+            // 官方自更新会在同目录留下 \`agy-real.<n>.old\`（每个几百 MB）。
+            // 只在生成 wrapper 时清一次，避免它们无限堆积。
+            if let leftovers = try? fm.contentsOfDirectory(atPath: cliDir.path) {
+                let olds = leftovers.filter { $0.hasSuffix(".old") }
+                for name in olds {
+                    try? fm.removeItem(at: cliDir.appendingPathComponent(name))
+                }
+                if !olds.isEmpty {
+                    report("清理 \(olds.count) 个更新残留（.old）", onProgress: onProgress)
+                }
             }
 
-            // 3. Copy dylib
-            let dylibSource = try resolveDylibSource()
-            report("复制 dylib: \(dylibSource.path)", onProgress: onProgress)
-            try copyFileReplacingExisting(from: dylibSource, to: dylibDest)
-
-            // 4. Copy entitlements
-            let entitlementsSource = try resolveEntitlementsSource()
-            report("复制 entitlements.plist", onProgress: onProgress)
-            try copyFileReplacingExisting(from: entitlementsSource, to: entitlementsDest)
-
-            // 5. Ensure proxy config exists (global, shared by all apps)
-            let configSource = try resolveProxyConfigSource()
-            report("代理配置文件: \(configSource.path)", onProgress: onProgress)
-
-            // 6. Re-sign the real binary
-            report("重签名 \(realBinary.lastPathComponent)", onProgress: onProgress)
-            try signingService.signSingleBinary(at: realBinary, entitlementsURL: entitlementsDest)
-
-            // 7. Create wrapper script
-            report("生成 wrapper 脚本: \(wrapper.path)", onProgress: onProgress)
+            report("生成 wrapper: \(wrapper.path)", onProgress: onProgress)
             if fm.fileExists(atPath: wrapper.path) {
                 try fm.removeItem(at: wrapper)
             }
             let realBinaryName = FileSystemPaths.activeApp.cliRealBinaryName
-            let wrapperEnvExports = FileSystemPaths.activeApp.cliWrapperEnvironment
+            let extraExports = FileSystemPaths.activeApp.cliWrapperEnvironment
                 .sorted { $0.key < $1.key }
                 .map { "export \($0.key)=\"\($0.value)\"" }
                 .joined(separator: "\n")
             let wrapperContent = """
             #!/bin/bash
             # antigravity-proxy-wrapper — generated by Antigravity Proxy Launcher.
-            # Regenerate with "修复"; do not edit by hand.
-            # Resolve the real path of this script (follow symlinks) so the sibling
-            # binary is found regardless of how the wrapper is invoked.
+            # 重新生成请点「生成 wrapper」；不要手改。
+            #
+            # 这里只补环境变量，然后 exec 真二进制：CLI 是 Go 程序，
+            # 只读 ProxyFromEnvironment，不读系统代理（没有 scutil），
+            # 也不认 DYLD 注入 —— 所以不需要 dylib、不需要重签名。
             SCRIPT_PATH="$0"
             while [ -L "$SCRIPT_PATH" ]; do
                 TARGET="$(readlink "$SCRIPT_PATH")"
@@ -241,39 +179,21 @@ final class PatchService {
                     *)  SCRIPT_PATH="$(dirname "$SCRIPT_PATH")/$TARGET" ;;
                 esac
             done
-            # Absolute path: DYLD_INSERT_LIBRARIES must not depend on the caller's cwd.
             SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
 
-            # Keep the bundled auto-updater out of this directory: it replaces the
-            # binary with an official build whose hardened runtime makes macOS
-            # ignore DYLD_INSERT_LIBRARIES, silently killing the tun injection.
-            \(wrapperEnvExports)
+            # 官方自动更新会把这个目录里的二进制换成官方构建，绕开我们的代理。
+            \(extraExports)
 
-            # Go 组件只认环境变量（DYLD 注入对它无效），所以不能把代理清空了事：
-            # 清掉终端里来源不明的设置后，统一指向本地 MITM 网关 18081。
+            # 终端里来源不明的代理设置先清掉，再统一指向本地 MITM 网关。
             unset ALL_PROXY all_proxy
             export HTTPS_PROXY="http://127.0.0.1:18081"
             export HTTP_PROXY="http://127.0.0.1:18081"
             export NO_PROXY="127.0.0.1,localhost"
 
-            # Self-heal: if the real binary was replaced behind our back (manual update,
-            # or an updater that ignored the switch above), re-apply our ad-hoc signature
-            # so the injected dylib is actually loaded.
-            if [ -x "$SCRIPT_DIR/\(realBinaryName)" ] && [ -f "$SCRIPT_DIR/entitlements.plist" ]; then
-                if ! codesign -d --entitlements - "$SCRIPT_DIR/\(realBinaryName)" 2>/dev/null | grep -q "disable-library-validation"; then
-                    codesign --force --options runtime --sign - --entitlements "$SCRIPT_DIR/entitlements.plist" "$SCRIPT_DIR/\(realBinaryName)" >/dev/null 2>&1 || echo "[agy-proxy] 警告: 重签名失败，DYLD 注入可能不生效" >&2
-                fi
-            fi
-
-            export DYLD_INSERT_LIBRARIES="$SCRIPT_DIR/libAntigravityTun.dylib"
-            export ANTIGRAVITY_CONFIG="$HOME/.config/antigravity/proxy_config.json"
-            # Trust MITM proxy CA bundle for Go binaries and Node.js
-            # SSL_CERT_FILE 对 Go 是「替换」语义：残缺的合并包（例如只抽到 login keychain
-            # 里几张用户证书）会让所有真实 HTTPS 报
-            # `x509: certificate signed by unknown authority`——首个命中就是
-            # oauth2.googleapis.com/token。所以必须先确认包里确实是一整套系统根。
+            # 让 Go / Node 信任 MITM CA。SSL_CERT_FILE 对 Go 是「替换」语义：
+            # 一份残缺的合并包会让所有真实 HTTPS 报 unknown authority，
+            # 所以先确认里面确实是一整套系统根（≥100 张）再导出。
             if [ -f "$HOME/.config/antigravity/combined_ca.pem" ]; then
-                # grep -c 无匹配时会返回 1 且仍打印 0，不能直接 `|| echo 0`（会拼出 "0\n0"）
                 CA_COUNT=$(grep -c 'BEGIN CERTIFICATE' "$HOME/.config/antigravity/combined_ca.pem" 2>/dev/null | head -n 1)
                 CA_COUNT=${CA_COUNT:-0}
                 if [ "$CA_COUNT" -ge 100 ]; then
@@ -283,271 +203,35 @@ final class PatchService {
             if [ -f "$HOME/.config/antigravity/goproxy_ca.pem" ]; then
                 export NODE_EXTRA_CA_CERTS="$HOME/.config/antigravity/goproxy_ca.pem"
             fi
-            # Redirect dylib logs to file to keep stderr clean for CLI output
-            export ANTIGRAVITY_LOG_FILE=1
-            export ANTIGRAVITY_LOG_PATH="$HOME/.config/antigravity/antigravity_proxy.$$.log"
+
             exec "$SCRIPT_DIR/\(realBinaryName)" "$@"
             """
             try wrapperContent.write(to: wrapper, atomically: true, encoding: .utf8)
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wrapper.path)
             wrapperCreated = true
 
-            // 8. Update user-facing symlink — always preserve the real binary as .original
+            // 用户可见路径 → wrapper（符号链接）
             report("更新符号链接: \(userSymlink.path) -> \(wrapper.path)", onProgress: onProgress)
             let isSymlink = (try? userSymlink.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) ?? false
 
-            // Ensure a .original backup of the real binary exists BEFORE we replace the symlink
-            if !fm.fileExists(atPath: backupPath) {
-                if isSymlink {
-                    // Resolve symlink to find the real binary and back that up
-                    let resolved = userSymlink.resolvingSymlinksInPath()
-                    if resolved.path != wrapper.path,
-                       fm.fileExists(atPath: resolved.path),
-                       fm.isExecutableFile(atPath: resolved.path) {
-                        try fm.copyItem(at: resolved, to: URL(fileURLWithPath: backupPath))
-                        report("已备份原始二进制 (从 symlink 解析): \(backupPath)", onProgress: onProgress)
-                    } else if fm.isExecutableFile(atPath: resolvedSource.path)
-                                && resolvedSource.path != wrapper.path {
-                        try fm.copyItem(at: resolvedSource, to: URL(fileURLWithPath: backupPath))
-                        report("已备份原始二进制 (从 resolvedSource): \(backupPath)", onProgress: onProgress)
-                    }
-                } else if fm.isExecutableFile(atPath: userSymlink.path) {
-                    try fm.copyItem(at: userSymlink, to: URL(fileURLWithPath: backupPath))
-                    report("已备份原始二进制: \(backupPath)", onProgress: onProgress)
-                }
+            if !fm.fileExists(atPath: backupPath), fm.isExecutableFile(atPath: resolvedSource.path),
+               resolvedSource.path != wrapper.path {
+                try fm.copyItem(at: resolvedSource, to: URL(fileURLWithPath: backupPath))
+                report("已备份原始二进制: \(backupPath)", onProgress: onProgress)
             }
 
-            // Verify backup exists before proceeding to the destructive step
-            guard fm.fileExists(atPath: backupPath) && fm.isExecutableFile(atPath: backupPath) else {
-                throw PatchServiceError.runtimeAssetMissing("备份原始二进制失败，中止修复以保护原文件")
-            }
-
-            // Remove existing symlink or file and create new symlink (destructive step)
             if fm.fileExists(atPath: userSymlink.path) || isSymlink {
                 try fm.removeItem(at: userSymlink)
             }
             symlinkReplaced = true
             try fm.createSymbolicLink(at: userSymlink, withDestinationURL: wrapper)
 
-            // 9. Persist metadata (use version captured before patching)
             report("写入 patch 元数据", onProgress: onProgress)
             try persistPatchMetadata(targetVersion: capturedVersion)
         } catch {
             rollbackCLI()
             throw error
         }
-    }
-
-    private func rollbackPatchedBundleIfNeeded() throws {
-        let fm = FileManager.default
-        let destination = FileSystemPaths.patchedApp
-        if fm.fileExists(atPath: destination.path) {
-            try fm.removeItem(at: destination)
-        }
-    }
-
-    /// 是否走「只写环境变量」的最小注入（不拷 dylib、不开 FakeIP、不装 SNI 分流器）。
-    ///
-    /// 判据：目标 ≥ 2.39 的 Antigravity / Antigravity IDE。
-    /// 这些版本的 Go `language_server` 用 `sysproxy.FromEnvironmentOrOS` 解代理，
-    /// 顺序是 **环境变量 → scutil 系统代理 → 直连**，因此把 `HTTPS_PROXY` 写进
-    /// `LSEnvironment` 就已经把模型调用送进网关，不需要 FakeIP + connect 改写；
-    /// 而 FakeIP（198.18.0.0/15）还会和 mihomo 的 fake-ip 段打架。
-    ///
-    /// 背景与实测见 docs/design/2026-12-no-injection-model-routing.md。
-    private var prefersEnvironmentOnlyRouting: Bool {
-        guard FileSystemPaths.activeApp.targetType == .appBundle,
-              FileSystemPaths.activeApp.injectsProxyEnvironment else { return false }
-        // 判据集中在 ProxyDeliveryMode，UI 与修复流程共用一份，避免版本比较漂移。
-        return !ProxyDeliveryMode.requiresDylibInjection(app: FileSystemPaths.activeApp)
-    }
-
-    func embedRuntimeAssets() throws {
-        if prefersEnvironmentOnlyRouting {
-            report("环境变量模式：跳过 dylib 拷贝（目标 ≥ 2.39，Go 组件直接读环境变量）", onProgress: nil)
-            return
-        }
-
-        let fm = FileManager.default
-        let resources = FileSystemPaths.patchedApp.appendingPathComponent("Contents/Resources", isDirectory: true)
-        try fm.createDirectory(at: resources, withIntermediateDirectories: true)
-
-        let dylibDestination = resources.appendingPathComponent("libAntigravityTun.dylib")
-        let dylibSource = try resolveDylibSource()
-        try copyFileReplacingExisting(from: dylibSource, to: dylibDestination)
-
-        // 辅助副本：注入本身走主包绝对路径（见 rewriteInfoPlist），这里额外把 dylib
-        // 镜像进各 Helper 的 Resources，兼容历史上按相对路径解析的 helper 与手动排查。
-        for helperResourceDir in helperResourceDirectories() {
-            try fm.createDirectory(at: helperResourceDir, withIntermediateDirectories: true)
-            try copyFileReplacingExisting(
-                from: dylibSource,
-                to: helperResourceDir.appendingPathComponent("libAntigravityTun.dylib")
-            )
-        }
-    }
-
-    func rewriteInfoPlist() throws {
-        let infoURL = FileSystemPaths.patchedApp.appendingPathComponent("Contents/Info.plist")
-        guard var dict = NSDictionary(contentsOf: infoURL) as? [String: Any] else {
-            throw PatchServiceError.plistWriteFailed
-        }
-
-        dict["SUEnableAutomaticChecks"] = false
-        // 必须写绝对路径：`@executable_path/../Resources/...` 只在主可执行文件的
-        // 层级成立。helper 进程（GeminiAppLauncher、Electron Helper、language_server）
-        // 继承 DYLD_INSERT_LIBRARIES 后会把路径拼成
-        // `.../Contents/Resources/Resources/libAntigravityTun.dylib`，dyld 找不到库
-        // 就 abort —— 用户看到的就是「点开没窗口、后台日志里子进程反复崩溃」。
-        let dylibPath = FileSystemPaths.patchedApp
-            .appendingPathComponent("Contents/Resources/libAntigravityTun.dylib")
-            .path
-        var launchEnvironment: [String: String] = [
-            "ANTIGRAVITY_CONFIG": FileSystemPaths.userProxyConfigFile.path
-        ]
-        if !prefersEnvironmentOnlyRouting {
-            launchEnvironment["DYLD_INSERT_LIBRARIES"] = dylibPath
-        }
-
-        // Electron 目标会拉起 Go 写的组件（language_server、内置 agy），这些程序
-        // 是 hardened runtime 的 Google 签名二进制，DYLD 注入不进去，只认环境变量。
-        // 写进 Info.plist 才能保证「从 Dock 直接双击」也带上代理，而不只是经由
-        // Launcher 启动时才正常。
-        if FileSystemPaths.activeApp.targetType == .appBundle,
-           FileSystemPaths.activeApp.injectsProxyEnvironment {
-            launchEnvironment["HTTPS_PROXY"] = "http://127.0.0.1:18081"
-            launchEnvironment["HTTP_PROXY"] = "http://127.0.0.1:18081"
-            launchEnvironment["NO_PROXY"] = "127.0.0.1,localhost"
-            // SSL_CERT_FILE 只在合并信任库**确实完整**时才写进 LSEnvironment。
-            //
-            // LSEnvironment 是启动期由 launchd 强制生效的，没有 Launcher 启动路径那种
-            // 「无效就回退系统信任库」的机会：一旦把残缺的 combined_ca.pem（例如只抽到
-            // login keychain 里几张用户证书）写死在这里，Electron 拉起的 Go 组件
-            // （language_server / 内置 agy）会把所有真实 HTTPS 判成
-            // `x509: certificate signed by unknown authority`——首个撞上的正是
-            // oauth2.googleapis.com/token，表现为「升级后无法登录 / 刷新 token 失败」。
-            // 宁可不注入（Go 回退系统信任库，真实 HTTPS 正常，只有被 MITM 的 AI 域名
-            // 拿不到自签 CA），也不要注入一个残缺信任库毒化全部流量。
-            // 修复前先把合并信任库自愈（缺失/残缺就重建），再决定要不要注入。
-            //
-            // 否则会出现这个隐蔽状态：信任库当时残缺 → 这次跳过注入 → 补丁包**永久**
-            // 失去 SSL_CERT_FILE，而之后信任库被修好了也不会自动补回来（Info.plist
-            // 只在修复时写）。实测用户会停在「信任库完整但未注入」的橙色状态里，
-            // 以为已经好了，实际上被网关 MITM 的 AI 域名缺自签 CA。
-            _ = CABundleService.ensure()
-
-            let combinedCAPath = FileSystemPaths.combinedCAFile.path
-            let combinedCount = FileSystemPaths.certificateCount(inFileAt: combinedCAPath)
-            if combinedCount >= FileSystemPaths.minimumSystemRootCount {
-                launchEnvironment["SSL_CERT_FILE"] = combinedCAPath
-            } else {
-                PatchLogWriter.append(
-                    "⚠️ 跳过 SSL_CERT_FILE 注入：combined_ca.pem 只有 \(combinedCount) 张证书"
-                    + "（门槛 \(FileSystemPaths.minimumSystemRootCount)），注入会破坏全部真实 HTTPS；"
-                    + "请先在 Launcher 里启动一次以重建合并信任库"
-                )
-            }
-            // NODE_EXTRA_CA_CERTS 是**追加**语义，指向单张自签 CA 永远安全。
-            launchEnvironment["NODE_EXTRA_CA_CERTS"] = FileSystemPaths.goproxyCAFile.path
-        }
-
-        dict["LSEnvironment"] = launchEnvironment
-
-        let nsDict = dict as NSDictionary
-        if !nsDict.write(to: infoURL, atomically: true) {
-            throw PatchServiceError.plistWriteFailed
-        }
-    }
-
-    func resignBundle(onProgress: ((String) -> Void)? = nil) throws {
-        let entitlements = try resolveEntitlementsSource()
-        try signingService.resignBundleInsideOut(
-            at: FileSystemPaths.patchedApp,
-            entitlementsURL: entitlements,
-            onProgress: onProgress
-        )
-    }
-
-    private func clearExtendedAttributes() throws {
-        _ = try CommandRunner.run(
-            "/usr/bin/xattr",
-            ["-cr", FileSystemPaths.patchedApp.path]
-        )
-    }
-    
-    /// 签名后清理隔离属性，确保修复后的应用不会被 Gatekeeper 拦截
-    private func clearExtendedAttributesAfterSigning() throws {
-        let appPath = FileSystemPaths.patchedApp.path
-
-        // xattr -cr 递归清理整个 app bundle 的所有扩展属性（单次调用）
-        _ = try? CommandRunner.run("/usr/bin/xattr", ["-cr", appPath])
-    }
-    
-
-
-    private func resolveDylibSource() throws -> URL {
-        let fm = FileManager.default
-        for candidate in FileSystemPaths.runtimeDylibCandidates {
-            if fm.fileExists(atPath: candidate.path) {
-                return candidate
-            }
-        }
-        throw PatchServiceError.runtimeAssetMissing("libAntigravityTun.dylib")
-    }
-
-    private func resolveEntitlementsSource() throws -> URL {
-        let fm = FileManager.default
-        for candidate in FileSystemPaths.entitlementsCandidates {
-            if fm.fileExists(atPath: candidate.path) {
-                return candidate
-            }
-        }
-        throw PatchServiceError.runtimeAssetMissing("entitlements.plist")
-    }
-
-    private func resolveProxyConfigSource() throws -> URL {
-        let fm = FileManager.default
-        let dest = FileSystemPaths.userProxyConfigFile
-        let destDir = dest.deletingLastPathComponent()
-
-        if fm.fileExists(atPath: dest.path) {
-            return dest
-        }
-
-        try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
-
-        if fm.fileExists(atPath: FileSystemPaths.bundledProxyConfigTemplate.path) {
-            try copyFileReplacingExisting(from: FileSystemPaths.bundledProxyConfigTemplate, to: dest)
-            return dest
-        }
-
-        let data = try JSONEncoder.pretty.encode(ProxyConfig.default)
-        try data.write(to: dest)
-        return dest
-    }
-
-    private func copyFileReplacingExisting(from source: URL, to destination: URL) throws {
-        let fm = FileManager.default
-        if fm.fileExists(atPath: destination.path) {
-            try fm.removeItem(at: destination)
-        }
-        try fm.copyItem(at: source, to: destination)
-    }
-
-    private func helperResourceDirectories() -> [URL] {
-        let frameworks = FileSystemPaths.patchedApp
-            .appendingPathComponent("Contents/Frameworks", isDirectory: true)
-        guard let children = try? FileManager.default.contentsOfDirectory(
-            at: frameworks,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
-        }
-
-        return children
-            .filter { $0.pathExtension == "app" && $0.lastPathComponent.contains("Helper") }
-            .map { $0.appendingPathComponent("Contents/Resources", isDirectory: true) }
     }
 
     func persistPatchMetadata(targetVersion: String? = nil) throws {
@@ -563,24 +247,6 @@ final class PatchService {
             appVersion = detectInstalledTargetApp()?.version ?? "unknown"
         }
 
-        // Compute real checksums for integrity verification.
-        // 必须按目标类型取对应文件：之前无条件先读 CLI 的 dylib，导致所有 App Bundle
-        // 目标记录的都是 CLI 那份的校验值，健康检查每次比对都判为漂移 → 无限要求修复。
-        let dylibChecksum: String = {
-            let dylibPath: URL
-            switch FileSystemPaths.activeApp.targetType {
-            case .cliBinary:
-                dylibPath = FileSystemPaths.patchedCLIDylib
-            case .appBundle:
-                dylibPath = FileSystemPaths.patchedApp
-                    .appendingPathComponent("Contents/Resources/libAntigravityTun.dylib")
-            }
-            if let data = try? Data(contentsOf: dylibPath) {
-                return SHA256.hash(data: data).compactMap { String(format: "%02x", $0) }.joined()
-            }
-            return "unavailable"
-        }()
-
         let configChecksum: String = {
             if let data = try? Data(contentsOf: FileSystemPaths.userProxyConfigFile) {
                 return SHA256.hash(data: data).compactMap { String(format: "%02x", $0) }.joined()
@@ -592,7 +258,7 @@ final class PatchService {
             launcherVersion: LauncherAppState.resolveLauncherVersion(),
             targetVersion: appVersion,
             patchedAt: Date(),
-            dylibChecksum: dylibChecksum,
+            dylibChecksum: "not-used",
             configChecksum: configChecksum
         )
 

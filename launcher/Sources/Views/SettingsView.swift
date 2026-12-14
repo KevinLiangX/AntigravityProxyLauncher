@@ -2,11 +2,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject private var appState: LauncherAppState
-    @EnvironmentObject private var authViewModel: AuthViewModel
-    @State private var revealGoogleClientSecret = false
     @State private var revealGithubToken = false
-    @State private var isTestingCredentials = false
-    @State private var credentialTestResult: String?
     /// 手动重启网关的进行状态与结果。以前点完只写日志，界面上毫无反馈。
     @State private var isRestartingGateway = false
     @State private var gatewayRestartFeedback: String?
@@ -28,12 +24,11 @@ struct SettingsView: View {
                     icon: "gearshape.fill",
                     iconColor: .gray,
                     title: "偏好设置",
-                    subtitle: "控制底层修复流程行为、自恢复策略与调度参数。"
+                    subtitle: "网关、模型映射与更新等本地设置。"
                 )
 
                 appearanceCard
                 gatewayCard
-                oauthCard
                 updateCard
                 footerCard
 
@@ -46,7 +41,6 @@ struct SettingsView: View {
             appState.loadSettings()
             refreshGatewayState()
         }
-        .animation(.easeInOut(duration: 0.25), value: credentialTestResult)
     }
 
     private var rowDivider: some View {
@@ -168,87 +162,6 @@ struct SettingsView: View {
         }
         .cardStyle()
         .animation(.easeInOut(duration: 0.2), value: gatewayRestartFeedback)
-    }
-
-    // MARK: - OAuth
-
-    private var oauthCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            SectionCardHeader(
-                icon: "person.badge.key",
-                iconColor: .mint,
-                title: "Google OAuth 登录",
-                subtitle: "配额看板与账号态依赖这组 OAuth 凭据"
-            ) {
-                authStatusBadge
-            }
-
-            VStack(spacing: 0) {
-                FormRow(title: "Client ID", subtitle: nil) {
-                    TextField("填写 Google OAuth Client ID", text: $appState.settingsDraft.googleOAuthClientID)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12, design: .monospaced))
-                        .multilineTextAlignment(.trailing)
-                        .frame(width: 300)
-                }
-
-                rowDivider
-
-                FormRow(title: "Client Secret", subtitle: nil) {
-                    HStack(spacing: 6) {
-                        Group {
-                            if revealGoogleClientSecret {
-                                TextField("填写 Google OAuth Client Secret", text: $appState.settingsDraft.googleOAuthClientSecret)
-                            } else {
-                                SecureField("填写 Google OAuth Client Secret", text: $appState.settingsDraft.googleOAuthClientSecret)
-                            }
-                        }
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12, design: .monospaced))
-                        .multilineTextAlignment(.trailing)
-
-                        Button {
-                            revealGoogleClientSecret.toggle()
-                        } label: {
-                            ButtonLabel(
-                                icon: revealGoogleClientSecret ? "eye.slash" : "eye",
-                                text: revealGoogleClientSecret ? "隐藏" : "显示"
-                            )
-                        }
-                        .buttonStyle(ModernActionButtonStyle(variant: .secondary, compact: true))
-                    }
-                    .frame(width: 300)
-                }
-            }
-            .padding(.horizontal, 12)
-            .background(innerSurface)
-
-            HStack(spacing: 10) {
-                Button(action: testOAuthCredentials) {
-                    ButtonLabel(
-                        icon: isTestingCredentials ? "hourglass" : "checkmark.shield",
-                        text: isTestingCredentials ? "验证中..." : "测试凭据有效性"
-                    )
-                }
-                .secondaryActionStyle()
-                .disabled(isTestingCredentials)
-
-                if let result = credentialTestResult {
-                    Text(result)
-                        .font(.system(size: 11))
-                        .foregroundStyle(result.hasPrefix("✓") ? .green : .red)
-                        .transition(.opacity)
-                }
-
-                Spacer()
-            }
-
-            Text("说明：若同时设置了环境变量 AG_GOOGLE_CLIENT_ID / AG_GOOGLE_CLIENT_SECRET，环境变量优先。点击「保存并应用」后凭据即生效。")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .cardStyle()
     }
 
     // MARK: - 更新
@@ -435,91 +348,4 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - OAuth 凭据验证
-
-    /// 通过尝试启动 OAuth 流程的第一步（构建授权 URL）来验证凭据是否有效。
-    /// 这不会真正打开浏览器，只会校验 client_id 是否合法。
-    private func testOAuthCredentials() {
-        guard !isTestingCredentials else { return }
-
-        let clientID = appState.settingsDraft.googleOAuthClientID.trimmingCharacters(in: .whitespacesAndNewlines)
-        let clientSecret = appState.settingsDraft.googleOAuthClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        guard !clientID.isEmpty, !clientSecret.isEmpty else {
-            credentialTestResult = "✗ 请先填写 Client ID 和 Client Secret"
-            return
-        }
-
-        guard !clientID.hasPrefix("YOUR_"), !clientSecret.hasPrefix("YOUR_") else {
-            credentialTestResult = "✗ 请替换为真实的 Google OAuth 凭据"
-            return
-        }
-
-        isTestingCredentials = true
-        credentialTestResult = nil
-
-        Task {
-            do {
-                // 通过构建一个最小化的授权 URL 来校验 client_id 格式
-                var components = URLComponents(url: URL(string: "https://accounts.google.com/o/oauth2/v2/auth")!, resolvingAgainstBaseURL: false)
-                components?.queryItems = [
-                    URLQueryItem(name: "client_id", value: clientID),
-                    URLQueryItem(name: "redirect_uri", value: "http://127.0.0.1:0/callback"),
-                    URLQueryItem(name: "response_type", value: "code"),
-                    URLQueryItem(name: "scope", value: "openid email"),
-                    URLQueryItem(name: "state", value: "test"),
-                    URLQueryItem(name: "code_challenge", value: "test"),
-                    URLQueryItem(name: "code_challenge_method", value: "S256")
-                ]
-
-                guard let url = components?.url else {
-                    throw NSError(domain: "Settings", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法构建授权 URL"])
-                }
-
-                // 尝试访问 Google OAuth 端点，验证 client_id 是否被 Google 识别
-                var request = URLRequest(url: url, timeoutInterval: 10)
-                request.httpMethod = "GET"
-
-                let (_, response) = try await URLSession.shared.data(for: request)
-                guard let http = response as? HTTPURLResponse else {
-                    throw NSError(domain: "Settings", code: 2, userInfo: [NSLocalizedDescriptionKey: "无效的响应"])
-                }
-
-                if http.statusCode == 200 {
-                    await MainActor.run {
-                        credentialTestResult = "✓ 凭据格式有效，Google 端点可达"
-                        isTestingCredentials = false
-                    }
-                } else if http.statusCode == 400 {
-                    await MainActor.run {
-                        // 400 通常表示 redirect_uri 不匹配，但 client_id 被识别了
-                        credentialTestResult = "✓ Client ID 被 Google 识别（redirect_uri 将在实际登录时动态指定）"
-                        isTestingCredentials = false
-                    }
-                } else {
-                    await MainActor.run {
-                        credentialTestResult = "✗ 服务器返回异常状态码 \(http.statusCode)"
-                        isTestingCredentials = false
-                    }
-                }
-            } catch {
-                await MainActor.run {
-                    credentialTestResult = "✗ 网络错误: \(error.localizedDescription)"
-                    isTestingCredentials = false
-                }
-            }
-        }
-    }
-
-    // MARK: - 认证状态徽章
-
-    private var authStatusBadge: some View {
-        StatusDotBadge(
-            text: authViewModel.accounts.isEmpty
-                ? "未登录"
-                : "已登录 \(authViewModel.accounts.count) 个账户",
-            color: authViewModel.accounts.isEmpty ? .secondary : .green
-        )
-        .help(authViewModel.activeAccount.map { "活跃账户：\($0.email)" } ?? "")
-    }
 }

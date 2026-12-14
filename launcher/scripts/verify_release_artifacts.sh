@@ -29,9 +29,7 @@ fi
 echo "[1/4] Validate ZIP content"
 REQUIRED_ZIP_ENTRIES=(
   "AntigravityProxyLauncher.app/Contents/MacOS/AntigravityProxyLauncher"
-  "AntigravityProxyLauncher.app/Contents/Resources/libAntigravityTun.dylib"
   "AntigravityProxyLauncher.app/Contents/Resources/proxy_config.template.json"
-  "AntigravityProxyLauncher.app/Contents/Resources/entitlements.plist"
   "AntigravityProxyLauncher.app/Contents/Resources/compatibility.json"
 )
 
@@ -66,7 +64,10 @@ if [[ ! -d "$MOUNT_DIR/AntigravityProxyLauncher.app" ]]; then
   exit 1
 fi
 
-if [[ ! -f "$MOUNT_DIR/AntigravityProxyLauncherCLI" ]]; then
+# CLI 只在发布流水线（package_release_artifacts.sh / sign_and_notarize.sh）里被塞进 DMG；
+# 本地 `build_universal.sh` 只产 GUI App。用 REQUIRE_CLI=1 打开这条断言，
+# 免得本地打包因为一个它本来就不该产的文件而失败。
+if [[ "${REQUIRE_CLI:-0}" == "1" && ! -f "$MOUNT_DIR/AntigravityProxyLauncherCLI" ]]; then
   echo "error: DMG missing AntigravityProxyLauncherCLI"
   exit 1
 fi

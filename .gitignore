@@ -55,3 +55,4 @@ launcher/build/
 # sni_redirect 编译产物（由 scripts/build_universal.sh 现场构建）
 tools/sni_redirect/sni_redirect
 tools/sni_redirect/sni_redirect.exe
+tools/mitm_proxy/mitm_proxy

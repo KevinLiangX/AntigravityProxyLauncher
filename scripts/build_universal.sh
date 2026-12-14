@@ -3,7 +3,6 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$(dirname "$0")/../launcher" && pwd)"
-DYLIB_DIR="$(cd "$(dirname "$0")/../AntigravityTun" && pwd)"
 OUTPUT_DIR="$(cd "$(dirname "$0")/../build_output" && pwd)"
 APP_NAME="AntigravityProxyLauncher"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -17,41 +16,14 @@ echo "=== Building AntigravityProxyLauncher v${VERSION} ==="
 # 新增/删除源文件后必须重新生成：否则 xcodebuild 拿着旧文件列表照样 BUILD SUCCEEDED，
 # 却编出一个「成功但内容过期」的包（实测踩过：新源文件没编进去，UI 还是上一版）。
 if command -v xcodegen >/dev/null 2>&1; then
-  echo "[0/5] xcodegen generate（project.yml → .xcodeproj）"
+  echo "[0/4] xcodegen generate（project.yml → .xcodeproj）"
   (cd "$PROJECT_DIR" && xcodegen generate --quiet)
 else
-  echo "[0/5] 未安装 xcodegen，沿用现有 .xcodeproj（新增源文件需手动登记到工程）"
+  echo "[0/4] 未安装 xcodegen，沿用现有 .xcodeproj（新增源文件需手动登记到工程）"
 fi
 
-# --- Step 1: Build dylib (universal) ---
-echo "[1/5] Building libAntigravityTun.dylib (universal)..."
-cd "$DYLIB_DIR"
-
-# Build for arm64
-xcodebuild -project AntigravityTun.xcodeproj -scheme AntigravityTun -configuration Release \
-  -arch arm64 \
-  CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
-  SYMROOT="$DYLIB_DIR/build_arm64" \
-  build 2>&1 | grep -E "BUILD|error" || true
-
-# Build for x86_64
-xcodebuild -project AntigravityTun.xcodeproj -scheme AntigravityTun -configuration Release \
-  -arch x86_64 \
-  CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
-  SYMROOT="$DYLIB_DIR/build_x86" \
-  build 2>&1 | grep -E "BUILD|error" || true
-
-# Lipo into universal
-mkdir -p "$DYLIB_DIR/build/Release"
-ARM64_DYLIB="$DYLIB_DIR/build_arm64/Release/libAntigravityTun.dylib"
-X86_DYLIB="$DYLIB_DIR/build_x86/Release/libAntigravityTun.dylib"
-DYLIB_SRC="$DYLIB_DIR/build/Release/libAntigravityTun.dylib"
-lipo -create "$ARM64_DYLIB" "$X86_DYLIB" -output "$DYLIB_SRC"
-rm -rf "$DYLIB_DIR/build_arm64" "$DYLIB_DIR/build_x86"
-echo "  Dylib: $(lipo -info "$DYLIB_SRC" | head -1)"
-
 # --- Step 1.5: Build Go Proxy ---
-echo "[1.5/5] Building Go MITM Proxy (universal)..."
+echo "[1/4] Building Go MITM Proxy (universal)..."
 PROXY_DIR="$PROJECT_DIR/../tools/mitm_proxy"
 cd "$PROXY_DIR"
 GOOS=darwin GOARCH=arm64 go build -o mitm_proxy_arm64 .
@@ -60,8 +32,12 @@ lipo -create mitm_proxy_arm64 mitm_proxy_x86_64 -output mitm_proxy
 rm mitm_proxy_arm64 mitm_proxy_x86_64
 echo "  Proxy: $(lipo -info mitm_proxy | head -1)"
 
+# 删除上一次的产物：xcodebuild 只做增量拷贝，**不会**清掉已从 Resources 里删掉的文件。
+# 不清理的话，删掉的 dylib / entitlements / oauth json 会一直躺在包里被打进 DMG。
+rm -rf "$OUTPUT_DIR/arm64" "$OUTPUT_DIR/x86_64"
+
 # --- Step 2: Build app for arm64 ---
-echo "[2/5] Building app for arm64..."
+echo "[2/4] Building app for arm64..."
 cd "$PROJECT_DIR"
 xcodebuild -project AntigravityProxyLauncher.xcodeproj -scheme AntigravityProxyLauncher \
   -configuration Release -arch arm64 \
@@ -70,7 +46,7 @@ xcodebuild -project AntigravityProxyLauncher.xcodeproj -scheme AntigravityProxyL
   build 2>&1 | grep -E "BUILD|error" || true
 
 # --- Step 3: Build app for x86_64 ---
-echo "[3/5] Building app for x86_64..."
+echo "[3/4] Building app for x86_64..."
 xcodebuild -project AntigravityProxyLauncher.xcodeproj -scheme AntigravityProxyLauncher \
   -configuration Release -arch x86_64 \
   MARKETING_VERSION="$VERSION" \
@@ -78,7 +54,7 @@ xcodebuild -project AntigravityProxyLauncher.xcodeproj -scheme AntigravityProxyL
   build 2>&1 | grep -E "BUILD|error" || true
 
 # --- Step 4: Create universal binary ---
-echo "[4/5] Creating universal binary..."
+echo "[3.5/4] Creating universal binary..."
 UNIVERSAL_APP="$OUTPUT_DIR/${APP_NAME}.app"
 rm -rf "$UNIVERSAL_APP"
 
@@ -105,15 +81,11 @@ for dylib in "$UNIVERSAL_APP/Contents/MacOS/"*.dylib; do
 done
 
 # Update the bundled resources
-cp "$DYLIB_SRC" "$UNIVERSAL_APP/Contents/Resources/libAntigravityTun.dylib"
-# 同步仓库内的副本：CLI target 与 swift build 都靠 FileSystemPaths.bundledDylib
-# 回退到这个路径，长期不同步会让 --verify-all 把健康的包判成「dylib 漂移」。
-cp "$DYLIB_SRC" "$REPO_ROOT/launcher/Resources/libAntigravityTun.dylib"
 cp "$PROXY_DIR/mitm_proxy" "$UNIVERSAL_APP/Contents/Resources/mitm_proxy"
 cp "$PROXY_DIR/.env" "$UNIVERSAL_APP/Contents/Resources/.env"
 
 # --- Step 5: Package ---
-echo "[5/5] Creating drag-to-install DMG and ZIP..."
+echo "[4/4] Creating drag-to-install DMG and ZIP..."
 DMG_NAME="${APP_NAME}_${VERSION}-macos_x86_64_arm64.dmg"
 ZIP_NAME="${APP_NAME}_${VERSION}-macos_x86_64_arm64.zip"
 
@@ -133,4 +105,3 @@ echo "=== Done ==="
 echo "  Universal binary: $(lipo -info "$UNIVERSAL_BIN")"
 echo "  DMG: $OUTPUT_DIR/$DMG_NAME ($(du -sh "$OUTPUT_DIR/$DMG_NAME" | cut -f1))"
 echo "  ZIP: $OUTPUT_DIR/$ZIP_NAME ($(du -sh "$OUTPUT_DIR/$ZIP_NAME" | cut -f1))"
-echo "  Dylib: $(lipo -info "$DYLIB_SRC" | head -1)"

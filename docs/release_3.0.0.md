@@ -1,4 +1,4 @@
-# 3.0.0：注入层重塑 —— 从 FakeIP 全量注入降到「只写环境变量」
+# 3.0.0：删掉整个注入层 —— 启动时注入，磁盘上什么都不留
 
 ## 为什么是重大版本
 
@@ -9,12 +9,18 @@ Antigravity 2.39 起，Go 写的 `language_server` 自己会解代理
 （`sysproxy.FromEnvironmentOrOS`：**环境变量 → scutil 系统代理 → 直连**），Electron/Chromium
 本来就跟随系统代理。**前提消失了，注入层该瘦身。**
 
-3.0.0 因此把默认形态改成 **仅 `Info.plist` 的 `LSEnvironment` 环境变量**：
+再往后一步：**连 `Info.plist` 都不用改。** 3.0.0 改成启动瞬间注入：
 
-- 不拷 dylib、不写 `DYLD_INSERT_LIBRARIES`
+- App 用 `NSWorkspace` 的 `OpenConfiguration.environment` 给进程一份 `HTTPS_PROXY`
+  （IDE 则写它自己的 `http.proxy`），**目标应用的任何文件都不被修改**
+- 不拷 dylib、不写 `DYLD_INSERT_LIBRARIES`、不 ad-hoc 重签名
 - 不开 FakeIP（不再和 mihomo 的 `fake-ip-range` 抢 `198.18.0.0/15`）
 - 不装 root SNI 分流器，不监听 443
-- 不改系统代理、不改 hosts、不往钥匙串装根证书 —— 作用域只有这一个 App
+- 不改系统代理、不改 hosts、不往钥匙串装根证书 —— 作用域只有这一个进程
+
+于是那些只为「往别人包里塞东西」而存在的代码整体删除：`SigningService`、
+`FakeIPBypassService`、`MigrationService`、`PatchVerificationService`、
+`PatchedAppHealthService`、`libAntigravityTun.dylib` 及其 18 处引用。
 
 ## 实测依据
 
@@ -34,28 +40,34 @@ Antigravity 2.40.0 副本，删除 `DYLD_INSERT_LIBRARIES`、`lsof` 确认 dylib
 
 | 位置 | 变更 |
 |---|---|
-| `PatchService.prefersEnvironmentOnlyRouting`（新增） | 目标为 app bundle 且版本 ≥ 2.39 时启用最小注入 |
-| `PatchService.embedRuntimeAssets()` | 最小注入下不再复制 `libAntigravityTun.dylib` |
-| `PatchService.rewriteInfoPlist()` | 最小注入下 `LSEnvironment` 只含代理/信任库/配置 6 个变量 |
-| `PatchService.patch()` | Antigravity 系列不再调用 `FakeIPBypassService.applyForTunnelApps()`，不再安装 SNI 分流器 |
-| `PatchedAppHealthService` | 健康判定分「环境变量模式 / dylib 模式」；前者校验 `HTTPS_PROXY` 指向本地网关、`SSL_CERT_FILE` 存在，不再误报"缺少 dylib" |
-| `scripts/agl_minimal_patch.sh`（新增） | 命令行 `apply / status / revert`，可对任意副本单独打/撤最小注入 |
-| `docs/design/2026-12-no-injection-model-routing.md`（新增） | 四条接入路线的取舍记录与实测数据 |
+| `LaunchService.launchOriginalAppWithGatewayEnvironment`（新主路径） | 启动瞬间注入环境变量；已运行的同 bundle 实例会先拒绝启动并提示关闭 |
+| `IDEProxySettingsService` | IDE 走自己的 `http.proxy`；启动后按网关日志确认是否真的接管 |
+| `PatchService`（重写，614 → 230 行） | 只剩 CLI wrapper：复制真二进制 + 写环境变量脚本，**不再注入 dylib、不再重签名** |
+| `CLIPatchHealthService`（原 `PatchedAppHealthService`） | 只判 wrapper：存在、可执行、元数据版本匹配、脚本头是我们的 |
+| `ProxyDeliveryMode` | 收敛为「App：启动注入」/「CLI：wrapper」两路；`< 2.39` 判为不支持而不是回退注入 |
+| `AppStatus` / `MenuBarAppStatus` | 删掉「修复版」概念，改为 `readyToLaunch` / `needsWrapper` / `wrapperReady` / `unsupportedVersion` |
+| 删除 | OAuth 登录栈（1378 行）、`libAntigravityTun` 工程与 dylib、`legacy_scripts/`、`tools/*` 草稿 |
+| `scripts/build_universal.sh` | 不再构建 dylib；构建前清理输出目录（xcodebuild 增量拷贝不会删已移除的资源） |
 
 ## 兼容矩阵
 
 | 目标 | 形态 | 说明 |
 |---|---|---|
-| Antigravity / Antigravity IDE **≥ 2.39** | **最小注入（新默认）** | 环境变量 → 网关 18081 |
-| Antigravity / IDE **< 2.39** | 旧形态（dylib + FakeIP） | 那些版本不读系统代理 |
-| Gemini | 旧形态（dylib + root SNI 443） | Network.framework 内建连，`connect` 拦不到 |
-| CLI（`agy` / `codex`） | 不变（wrapper 内条件 export） | — |
+| Antigravity **≥ 2.39** | 启动注入（环境变量） | Go 组件按 环境变量 → scutil → 直连 解析代理 |
+| Antigravity IDE **≥ 2.10** | 启动注入（`http.proxy`） | VS Code 分支不读 `HTTPS_PROXY`，只认自己的设置 |
+| Antigravity **< 2.39** / IDE **< 2.10** | **不支持** | UI 直接提示升级；不再提供 dylib 兜底 |
+| CLI（`agy`） | wrapper（条件 export） | Go 程序只读 `ProxyFromEnvironment`，连系统代理都不看 |
+| CLI（`codex`） | 占位 | 尚未接入，UI 显示「随后版本支持」 |
 
 ## 升级说明
 
-1. 从 2.8.x 升上来后需要**重新修复一次**：老的 `_Unlocked.app` 里还留着 dylib 与 `DYLD_INSERT_LIBRARIES`。
-2. 修复完成后 `vmmap` / `lsof` 里不应再出现 `libAntigravityTun.dylib`；`Info.plist` 的 `LSEnvironment` 应只有 6 个变量。
-3. 想手动验证某个副本：`scripts/agl_minimal_patch.sh status /path/to/X.app`，回滚用 `revert`。
+1. 从 2.8.x 升上来后**不需要再修复**：App 目标不再有修复产物，点「启动应用」即可。
+2. 旧的 `~/Applications/Antigravity_Unlocked.app` 可以删掉；想留着的话用
+   `scripts/agl_minimal_patch.sh revert /path/to/X.app` 把 `Info.plist` 还原成官方形态。
+3. 老版本 CLI wrapper（含 `DYLD_INSERT_LIBRARIES` 的那份）需要重新生成一次：
+   点「生成 wrapper」即可，新版脚本只 export 环境变量。
+4. 想确认某个 App 副本是否还带着旧补丁：
+   `scripts/agl_minimal_patch.sh status /Applications/Antigravity.app`
 
 ## 自签 CA（可选，**默认关闭**）
 
@@ -195,8 +207,9 @@ Antigravity IDE 2.10.0 → 阈值 (2, 10)：≥ 走 settings.json
 ```
 
 拿主 App 的表去套 IDE 会把 2.10 判成「低于 2.39、必须修复」——这是实测踩过的误判。
-所以 `ProxyDeliveryMode` 里两条线各用各的阈值；版本读不到时判为「需要修复」，
-保留 dylib 这条退路，而不是点了启动发现模型静默走直连。
+所以 `ProxyDeliveryMode` 里两条线各用各的阈值。低于阈值时**直接判不支持**（UI 提示升级）：
+3.0.0 已经没有 dylib 退路，假装能修只会让用户点了启动发现模型静默走直连。
+版本读不到时仍放行一次（让网关日志去证明有没有流量），而不是拦在门口。
 
 ### 生效确认
 

@@ -57,6 +57,53 @@ Antigravity 2.40.0 副本，删除 `DYLD_INSERT_LIBRARIES`、`lsof` 确认 dylib
 2. 修复完成后 `vmmap` / `lsof` 里不应再出现 `libAntigravityTun.dylib`；`Info.plist` 的 `LSEnvironment` 应只有 6 个变量。
 3. 想手动验证某个副本：`scripts/agl_minimal_patch.sh status /path/to/X.app`，回滚用 `revert`。
 
+## 自签 CA（可选，**默认关闭**）
+
+网关 MITM 需要目标进程信任一张 CA。2.x 用的是 goproxy 内置 CA，而它的私钥
+`CA_KEY` 是硬编码在公开库源码里的（`goproxy@v1.8.4/certs.go:77`）。只要信任范围
+被限制在注入进程的 `SSL_CERT_FILE` 内，风险有限；但任何人把这套 CA 装进系统钥匙串，
+就等于把"能签任意站点"的钥匙公开了。
+
+3.0.0 的网关已经能自己生成 CA，但**默认不启用**，行为与 2.x 完全一致。
+
+| 开关 | 效果 |
+|---|---|
+| 不设 | 使用 goproxy 内置 CA（默认） |
+| `AGL_SELF_SIGNED_CA=1` | 首启生成 `~/.config/antigravity/mitm_ca.pem` + `mitm_ca.key`(0600)，之后复用 |
+| `GOPROXY_CA_FILE=<path>` | 使用给定的合并 PEM（同一文件内 cert + key），优先级高于自签 |
+
+幂等性：CA 存在且未过期就复用，不会每次启动换一张——否则已合并进信任库的那份立刻失效。
+私钥损坏或临近过期（7 天内）才会重新生成。
+
+生效状态可以直接看：
+
+```bash
+curl -s http://127.0.0.1:18081/__agl/health | python3 -m json.tool | grep -A6 '"ca"'
+```
+
+```json
+"ca": {"source":"self-signed","sha256":"e1df8fe165784138...",
+       "subject":"AntigravityProxyLauncher / Antigravity Local Gateway CA",
+       "not_after":"2036-12-14T08:23:07Z","cert_path":".../goproxy_ca.pem"}
+```
+
+**切换顺序（顺序错会让目标进程握手失败）**：
+
+1. 给网关设 `AGL_SELF_SIGNED_CA=1` 并重启，确认 `ca.source=self-signed`；
+2. 让 Launcher 重建信任库（把新的 `goproxy_ca.pem` 合并进 `combined_ca.pem`）；
+3. 再启动目标 App —— `SSL_CERT_FILE` 路径不变，但内容已含新 CA。
+
+过渡期建议 `combined_ca.pem` 里**同时保留**新旧两张 CA，等确认无回退再清理。
+
+实测（`/tmp/aglca` 隔离目录）：
+
+```
+issuer=O=AntigravityProxyLauncher, CN=Antigravity Local Gateway CA
+subject=O=GoProxy untrusted MITM proxy Inc, CN=daily-cloudcode-pa.googleapis.com
+Verify return code: 0 (ok)
+http=200  →  data: {"response":{"candidates":[{"content":{"parts":[{"text":"Hi"}] ...
+```
+
 ## 已知限制
 
 - **Chromium 侧不进网关**：它读系统代理（7897），所以 UI 里的模型目录不是「窗口改写后」的视图；

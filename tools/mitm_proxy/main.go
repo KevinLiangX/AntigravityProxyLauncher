@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -86,7 +87,11 @@ func conditionalMitm() goproxy.FuncHttpsHandler {
 			} else if os.Getenv("MITM_DEBUG") == "true" {
 				log.Printf("[CONNECT] MITM intercept: %s (total: %d)", host, count)
 			}
-			return goproxy.MitmConnect, host
+			action := goproxy.MitmConnect
+			if mitmCAConfig != nil {
+				action.TLSConfig = mitmCAConfig
+			}
+			return action, host
 		}
 		log.Printf("[CONNECT] Tunnel passthrough: %s", host)
 		return goproxy.OkConnect, host
@@ -182,13 +187,30 @@ func main() {
 
 	configureOutbound(proxy)
 
-	// Export goproxy CA certificate to absolute paths
+	// 决定实际生效的 CA（默认仍是 goproxy 内置；自签见 ca_selfsigned.go）
+	activeCA = applyCA()
+	if activeCA.Warning != "" {
+		log.Printf("[MITM] CA warning: %s", activeCA.Warning)
+	}
+
+	// 导出当前生效的 CA 证书：Launcher 会把它合并进 combined_ca.pem，
+	// 再通过 LSEnvironment 的 SSL_CERT_FILE 交给目标进程。
 	goproxyCA := os.Getenv("GOPROXY_CA_PATH")
 	if goproxyCA == "" {
-		goproxyCA = os.Getenv("HOME") + "/.config/antigravity/goproxy_ca.pem"
+		// 必须跟随 ANTIGRAVITY_CONFIG_DIR：测试/多实例场景下按 HOME 写会把
+		// 临时 CA 覆盖到真实安装目录的信任库来源上。
+		goproxyCA = filepath.Join(caConfigDir(), "goproxy_ca.pem")
 	}
-	os.WriteFile(goproxyCA, goproxy.CA_CERT, 0644)
-	log.Printf("[MITM] CA certificate exported to %s", goproxyCA)
+	if err := os.WriteFile(goproxyCA, activeCACertPEM, 0644); err != nil {
+		log.Printf("[MITM] 导出 CA 失败 %s: %v", goproxyCA, err)
+	} else {
+		activeCA.CertPath = goproxyCA
+	}
+	fp := activeCA.SHA256
+	if len(fp) > 16 {
+		fp = fp[:16]
+	}
+	log.Printf("[MITM] CA in use: source=%s sha256=%s exported=%s", activeCA.Source, fp, goproxyCA)
 
 	// Handle CONNECT requests — only MITM AI API domains, tunnel everything else
 	proxy.OnRequest().HandleConnect(conditionalMitm())
@@ -533,6 +555,7 @@ func (w *proxyWrapper) handleHealth(rw http.ResponseWriter) {
 		"routing_rules":         countRules(routing),
 		"providers":             countProviders(routing),
 		"upstream":              upstreamSummary(),
+		"ca":                    activeCA,
 	}
 
 	rw.Header().Set("Content-Type", "application/json")

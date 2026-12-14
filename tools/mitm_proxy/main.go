@@ -8,8 +8,10 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,11 +28,15 @@ import (
 
 // defaultMitmHosts lists domains that should be MITM-intercepted for model routing.
 // These can be overridden via the mitm_hosts field in proxy_config.json.
+// 只做精确匹配与子域匹配（见 shouldMitm），所以每个真实会被访问的主机都要写明。
+// `daily-cloudcode-pa.googleapis.com` 必须单独列：它是 `daily-` 前缀的同一层标签，
+// 不是 `cloudcode-pa.googleapis.com` 的子域，靠后缀匹配不到。
 var defaultMitmHosts = []string{
 	"api.openai.com",
 	"api.anthropic.com",
 	"generativelanguage.googleapis.com",
 	"cloudcode-pa.googleapis.com",
+	"daily-cloudcode-pa.googleapis.com",
 }
 
 // mitmHosts is loaded from proxy_config.json at startup, falling back to defaults.
@@ -53,7 +59,9 @@ func shouldMitm(host string) bool {
 		h = host[:colonIdx]
 	}
 	for _, mh := range mitmHosts {
-		if h == mh || strings.HasSuffix(h, "."+mh) || strings.Contains(h, mh) {
+		// 只接受精确匹配与子域匹配。曾经用 strings.Contains，导致
+		// `api.openai.com.attacker.example` 这类主机名也会被解包。
+		if h == mh || strings.HasSuffix(h, "."+mh) {
 			return true
 		}
 	}
@@ -79,7 +87,11 @@ func conditionalMitm() goproxy.FuncHttpsHandler {
 			} else if os.Getenv("MITM_DEBUG") == "true" {
 				log.Printf("[CONNECT] MITM intercept: %s (total: %d)", host, count)
 			}
-			return goproxy.MitmConnect, host
+			action := goproxy.MitmConnect
+			if mitmCAConfig != nil {
+				action.TLSConfig = mitmCAConfig
+			}
+			return action, host
 		}
 		log.Printf("[CONNECT] Tunnel passthrough: %s", host)
 		return goproxy.OkConnect, host
@@ -88,7 +100,7 @@ func conditionalMitm() goproxy.FuncHttpsHandler {
 
 func main() {
 	// Ensure data dir exists (may be needed before logging writes)
-	_ = os.MkdirAll(os.Getenv("HOME") + "/.config/antigravity", 0755)
+	_ = os.MkdirAll(os.Getenv("HOME")+"/.config/antigravity", 0755)
 
 	// Setup logging with rotation: max 10 MB, keep one backup
 	logFile := openLogFile(os.Getenv("HOME") + "/.config/antigravity/mitm_proxy.log")
@@ -175,13 +187,30 @@ func main() {
 
 	configureOutbound(proxy)
 
-	// Export goproxy CA certificate to absolute paths
+	// 决定实际生效的 CA（默认仍是 goproxy 内置；自签见 ca_selfsigned.go）
+	activeCA = applyCA()
+	if activeCA.Warning != "" {
+		log.Printf("[MITM] CA warning: %s", activeCA.Warning)
+	}
+
+	// 导出当前生效的 CA 证书：Launcher 会把它合并进 combined_ca.pem，
+	// 再通过 LSEnvironment 的 SSL_CERT_FILE 交给目标进程。
 	goproxyCA := os.Getenv("GOPROXY_CA_PATH")
 	if goproxyCA == "" {
-		goproxyCA = os.Getenv("HOME") + "/.config/antigravity/goproxy_ca.pem"
+		// 必须跟随 ANTIGRAVITY_CONFIG_DIR：测试/多实例场景下按 HOME 写会把
+		// 临时 CA 覆盖到真实安装目录的信任库来源上。
+		goproxyCA = filepath.Join(caConfigDir(), "goproxy_ca.pem")
 	}
-	os.WriteFile(goproxyCA, goproxy.CA_CERT, 0644)
-	log.Printf("[MITM] CA certificate exported to %s", goproxyCA)
+	if err := os.WriteFile(goproxyCA, activeCACertPEM, 0644); err != nil {
+		log.Printf("[MITM] 导出 CA 失败 %s: %v", goproxyCA, err)
+	} else {
+		activeCA.CertPath = goproxyCA
+	}
+	fp := activeCA.SHA256
+	if len(fp) > 16 {
+		fp = fp[:16]
+	}
+	log.Printf("[MITM] CA in use: source=%s sha256=%s exported=%s", activeCA.Source, fp, goproxyCA)
 
 	// Handle CONNECT requests — only MITM AI API domains, tunnel everything else
 	proxy.OnRequest().HandleConnect(conditionalMitm())
@@ -189,7 +218,16 @@ func main() {
 	// Log response errors
 	proxy.OnResponse().DoFunc(func(resp *http.Response, ctx *goproxy.ProxyCtx) *http.Response {
 		if resp != nil && resp.StatusCode >= 400 {
-			log.Printf("[RESP-ERR] %s %s → %d", ctx.Req.Method, ctx.Req.URL.String(), resp.StatusCode)
+			// 客户端已经放弃的请求单独记：它从没看到这个状态码，算进错误率只会淹没真实故障。
+			// 判据以 handler 打的标记为准——goproxy 里 req 会被多次 clone，
+			// 用 ctx.Req.Context().Err() 判断并不可靠（实测标记前一律落进 RESP-ERR）。
+			if resp.Header.Get(handler.CanceledMarkerHeader) != "" {
+				resp.Header.Del(handler.CanceledMarkerHeader)
+				log.Printf("[RESP-CANCEL] %s %s → %d (client gone, excluded from errors)",
+					ctx.Req.Method, ctx.Req.URL.String(), resp.StatusCode)
+			} else {
+				log.Printf("[RESP-ERR] %s %s → %d", ctx.Req.Method, ctx.Req.URL.String(), resp.StatusCode)
+			}
 		}
 		return resp
 	})
@@ -399,7 +437,22 @@ type proxyWrapper struct {
 	providerRegistry *provider.Registry
 }
 
+const healthPath = "/__agl/health"
+
+// processStart 用于健康检查里报告 uptime。
+var processStart = time.Now()
+
 func (w *proxyWrapper) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	// 控制接口：网关监听 0.0.0.0（局域网可当代理用），所以这里只放行回环来源。
+	if r.URL.Path == healthPath {
+		if !isLoopbackRemote(r.RemoteAddr) {
+			http.Error(rw, "forbidden", http.StatusForbidden)
+			return
+		}
+		w.handleHealth(rw)
+		return
+	}
+
 	// Handle direct reverse-proxy API calls (non-CONNECT)
 	if r.Method != "CONNECT" {
 		// 1. Return OpenAI-compatible model list for GET /v1/models or GET /models
@@ -426,11 +479,13 @@ func (w *proxyWrapper) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		if h != nil {
 			log.Printf("[ReverseProxy] Direct API call: %s %s -> %s", r.Method, r.URL.Path, h.Name())
 			r.Header.Set(handler.ExternalAPIHeader, "1")
-			ctx := &goproxy.ProxyCtx{Req: r}
+			// handler 内部会用到 ctx.Proxy.Tr（goproxy/ctx.go:51 的 RoundTrip 回退），
+			// 只填 Req 会让反向代理分支直接 panic。
+			ctx := &goproxy.ProxyCtx{Req: r, Proxy: w.goproxy}
 			_, resp := h.Handle(r, ctx)
 			if resp != nil {
 				for k, v := range resp.Header {
-				rw.Header()[k] = v
+					rw.Header()[k] = v
 				}
 				rw.WriteHeader(resp.StatusCode)
 				if resp.Body != nil {
@@ -477,6 +532,78 @@ func streamCopyWithFlush(rw http.ResponseWriter, body io.Reader) {
 			return
 		}
 	}
+}
+
+// isLoopbackRemote 判断请求来源是否为本机回环地址。
+func isLoopbackRemote(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// handleHealth 报告网关可自检的事实：监听、白名单、路由开关、规则与 provider 数量。
+// 只读、不触发任何上游请求，供 Launcher 与脚本探活（替代"端口通就算活着"）。
+func (w *proxyWrapper) handleHealth(rw http.ResponseWriter) {
+	routing := config.LoadModelRouting()
+
+	hosts := mitmHosts
+	if len(hosts) == 0 {
+		hosts = defaultMitmHosts
+	}
+
+	payload := map[string]any{
+		"status":                "ok",
+		"pid":                   os.Getpid(),
+		"uptime_seconds":        int(time.Since(processStart).Seconds()),
+		"listen":                "0.0.0.0:" + currentPort(),
+		"mitm_hosts":            hosts,
+		"model_routing_enabled": config.IsModelRoutingEnabled(),
+		"routing_rules":         countRules(routing),
+		"providers":             countProviders(routing),
+		"upstream":              upstreamSummary(),
+		"ca":                    activeCA,
+	}
+
+	rw.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(rw).Encode(payload)
+}
+
+func countRules(routing *config.ModelRouting) int {
+	if routing == nil {
+		return 0
+	}
+	return len(routing.Rules)
+}
+
+func countProviders(routing *config.ModelRouting) int {
+	if routing == nil {
+		return 0
+	}
+	return len(routing.Providers)
+}
+
+// upstreamSummary 只暴露类型与地址，绝不回显凭据。
+func upstreamSummary() string {
+	for _, key := range []string{"UPSTREAM_PROXY", "SOCKS5_PROXY"} {
+		if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+			if u, err := url.Parse(raw); err == nil && u.Host != "" {
+				return u.Scheme + "://" + u.Host
+			}
+			return "configured"
+		}
+	}
+	return "direct"
+}
+
+// currentPort 与启动时使用的端口保持一致，便于探活核对。
+func currentPort() string {
+	if port := os.Getenv("MITM_PROXY_PORT"); port != "" {
+		return port
+	}
+	return "18081"
 }
 
 func (w *proxyWrapper) handleModelsList(rw http.ResponseWriter, r *http.Request) {

@@ -146,7 +146,12 @@ private struct SidebarStatusFooter: View {
         }
         .background(.bar)
         .onAppear { refreshGateway() }
-        .onReceive(gatewayPoller) { _ in refreshGateway() }
+        .onReceive(gatewayPoller) { _ in
+            refreshGateway()
+            // 用户可能直接 Cmd+Q 或在 Dock 里退出：这里跟着刷一次，按钮才会从
+            // 「关闭应用」翻回「启动应用」，而不是一直停在运行中。
+            appState.refreshOriginalAppRunning()
+        }
     }
 
     private var gatewayLabel: String {
@@ -284,7 +289,6 @@ private struct HealthPill: View {
 
 private struct OverviewView: View {
     @EnvironmentObject private var appState: LauncherAppState
-    @EnvironmentObject private var authViewModel: AuthViewModel
 
     @State private var showCleanEnvironmentConfirm = false
     @State private var showClearLogsConfirm = false
@@ -306,13 +310,13 @@ private struct OverviewView: View {
 
     private var statusColor: Color {
         switch appState.status {
-        case .running, .patchedReady:
+        case .running, .wrapperReady, .readyToLaunch:
             return .green
-        case .patching, .launching, .cleaning:
+        case .generating, .launching, .cleaning:
             return .blue
-        case .targetAppInstalled, .patchedAppMissing, .patchedAppOutdated:
+        case .needsWrapper, .wrapperOutdated, .unsupportedVersion:
             return .orange
-        case .targetAppMissing, .targetAppUnsupportedVersion, .error, .repairRequired:
+        case .targetAppMissing, .error, .repairRequired:
             return .red
         }
     }
@@ -321,9 +325,9 @@ private struct OverviewView: View {
         switch appState.status {
         case .running:
             return "checkmark.circle.fill"
-        case .patchedReady:
+        case .wrapperReady:
             return "bolt.badge.clock.fill"
-        case .patching, .launching, .cleaning:
+        case .generating, .launching, .cleaning:
             return "arrow.triangle.2.circlepath"
         case .error, .repairRequired:
             return "exclamationmark.triangle.fill"
@@ -334,7 +338,7 @@ private struct OverviewView: View {
 
     private var isStatusPulsing: Bool {
         switch appState.status {
-        case .patching, .launching, .cleaning: return true
+        case .generating, .launching, .cleaning: return true
         default: return false
         }
     }
@@ -416,7 +420,7 @@ private struct OverviewView: View {
         }
     }
 
-    /// 目标应用切换器：每个目标带实时状态呼吸点（运行中 / 已就绪 / 已安装 / 未安装）
+    /// 目标应用切换器：每个目标带实时状态呼吸点（运行中 / 可直接启动 / 已就绪 / 需修复 / 未安装）
     private func appSwitcher(compact: Bool) -> some View {
         HStack(spacing: 3) {
             let apps = TargetApp.allCases.filter { $0 != .codex }
@@ -475,12 +479,17 @@ private struct OverviewView: View {
         .fixedSize()
     }
 
+    /// 目标切换器上的状态点：
+    /// 绿=运行中，青=免修复就绪（点了就能用），蓝=修复版已就绪，
+    /// 橙=装了但还差一步（需要修复），灰=未安装。
     private func statusColor(for status: MenuBarAppStatus?) -> Color {
         guard let status else { return Color.secondary.opacity(0.35) }
         if status.isRunning { return .green }
+        if !status.isInstalled { return Color.secondary.opacity(0.35) }
+        if status.isVersionUnsupported { return .orange }
+        if !status.needsWrapper { return .teal }
         if status.isPatched { return .blue }
-        if status.isInstalled { return .orange }
-        return Color.secondary.opacity(0.35)
+        return .orange
     }
 
     private var refreshButton: some View {
@@ -591,14 +600,18 @@ private struct OverviewView: View {
                             mono: true,
                             action: app.appPath.hasPrefix("/") ? { revealInFinder(app.appPath) } : nil
                         )
-                        let patchedExists = FileManager.default.fileExists(atPath: FileSystemPaths.patchedApp.path)
-                        HeroMetaRow(
-                            label: "解锁版",
-                            value: patchedExists ? FileSystemPaths.patchedApp.path : "(未生成 / 已清理)",
-                            mono: true,
-                            secondary: !patchedExists,
-                            action: patchedExists ? { revealInFinder(FileSystemPaths.patchedApp.path) } : nil
-                        )
+                        if appState.selectedApp.targetType == .cliBinary {
+                            let wrapperExists = FileManager.default.fileExists(
+                                atPath: FileSystemPaths.patchedCLIWrapper.path
+                            )
+                            HeroMetaRow(
+                                label: "代理 wrapper",
+                                value: wrapperExists ? FileSystemPaths.patchedCLIWrapper.path : "(未生成)",
+                                mono: true,
+                                secondary: !wrapperExists,
+                                action: wrapperExists ? { revealInFinder(FileSystemPaths.patchedCLIWrapper.path) } : nil
+                            )
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
@@ -636,13 +649,13 @@ private struct OverviewView: View {
 
             if let ca = appState.caBundleStatus, ca.needsAttention {
                 InlineBannerView(
-                    style: ca.severity == .needsRepair ? .danger : .warning,
+                    style: .warning,
                     message: ca.summary
                 ) {
                     switch ca.severity {
-                    case .needsRepair, .injectionMissing:
-                        Button(ca.severity == .needsRepair ? "立即重新修复" : "重新修复") {
-                            appState.patchOnly()
+                    case .injectionMissing:
+                        Button("重新生成 wrapper") {
+                            appState.generateWrapper()
                         }
                         .secondaryActionStyle()
                         .disabled(appState.isRunningWorkflow || !proxyConnected)
@@ -680,40 +693,85 @@ private struct OverviewView: View {
                 .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(.secondary)
 
-            if appState.appInfo != nil {
-                if appState.status == .running {
-                    Button {
-                        appState.stopPatchedAppOnly()
-                    } label: {
-                        ButtonLabel(
-                            icon: "stop.circle",
-                            text: appState.selectedApp.targetType == .cliBinary ? "终止进程" : "关闭应用"
-                        )
-                        .frame(maxWidth: .infinity)
+            if appState.appInfo != nil && !isAppInfoCurrent {
+                // 切换目标的过渡帧：还没拿到新目标的信息，先不给按钮，
+                // 否则会先画一遍上一个应用的按钮再跳变。
+                Label("正在读取目标应用信息…", systemImage: "hourglass")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .labelStyle(.titleAndIcon)
+            } else if appState.appInfo != nil {
+                if appState.selectedApp.targetType == .cliBinary {
+                    // CLI：wrapper 注入是唯一通道，保持「先修复再验证」。
+                    if appState.status == .running {
+                        Button {
+                            appState.stopCLIOnly()
+                        } label: {
+                            ButtonLabel(icon: "stop.circle", text: "终止进程")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .dangerActionStyle()
+                        .disabled(appState.isRunningWorkflow)
+                    } else if appState.status == .wrapperReady {
+                        Button {
+                            appState.verifyCLIInstall()
+                        } label: {
+                            ButtonLabel(icon: "play.circle.fill", text: "验证安装")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .successActionStyle()
+                        .disabled(appState.isRunningWorkflow)
                     }
-                    .dangerActionStyle()
-                    .disabled(appState.isRunningWorkflow)
-
-                    patchedAppButton(label: "修复应用", disabled: appState.isRunningWorkflow || !proxyConnected)
+                    generateWrapperButton(label: "生成 wrapper", disabled: appState.isRunningWorkflow || !proxyConnected)
                     cleanEnvironmentButton
-                } else if appState.status == .patchedReady {
-                    Button {
-                        appState.launchPatchedAppOnly()
-                    } label: {
-                        ButtonLabel(
-                            icon: "play.circle.fill",
-                            text: appState.selectedApp.targetType == .cliBinary ? "验证安装" : "启动应用"
-                        )
-                        .frame(maxWidth: .infinity)
-                    }
-                    .successActionStyle()
-                    .disabled(appState.isRunningWorkflow)
+                } else if !isVersionSupported {
+                    // 版本低于门槛：3.0.0 不再提供 dylib 兜底，只能劝升级。
+                    Label("当前版本过低，请先升级", systemImage: "arrow.up.circle")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.orange)
+                        .labelStyle(.titleAndIcon)
 
-                    patchedAppButton(label: "修复应用", disabled: appState.isRunningWorkflow || !proxyConnected)
-                    cleanEnvironmentButton
+                    Text(unsupportedVersionExplanation)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    patchedAppButton(label: "修复应用", disabled: appState.isRunningWorkflow || !proxyConnected)
-                    cleanEnvironmentButton
+                    // App 目标只有一条路：免修复直启。启动/关闭都针对原件，
+                    // 不产生任何修复产物，所以这里没有「修复」，也没有「清理环境」。
+                    if appState.originalAppRunning {
+                        Button {
+                            appState.stopOriginalApp()
+                        } label: {
+                            ButtonLabel(icon: "stop.circle", text: "关闭应用")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .dangerActionStyle()
+                        .disabled(appState.isRunningWorkflow)
+                        .help("关闭当前运行的实例（免修复直启起的就是它）")
+                    } else {
+                        Button {
+                            appState.launchUnpatchedWithGateway()
+                        } label: {
+                            ButtonLabel(icon: "play.circle.fill", text: "启动应用")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .successActionStyle()
+                        .disabled(appState.isRunningWorkflow || !proxyConnected)
+                        .help("启动时注入网关配置，仅该进程生效；不修改目标应用任何文件")
+                    }
+
+                    repairNotNeededHint
+
+                    // 2.x 留下的修复副本可能还在盘上：只在它真的存在时才给清理入口。
+                    if appState.allAppStatuses[appState.selectedApp]?.isPatched == true {
+                        cleanEnvironmentButton
+                    }
+
+                    Label(appState.originalAppRunning ? "运行中：点「关闭应用」即可退出" : "点「启动应用」即可，无需修复",
+                          systemImage: "checkmark.seal")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .labelStyle(.titleAndIcon)
                 }
             } else {
                 Text("安装目标应用后，这里会出现一键修复与启动入口。")
@@ -777,7 +835,6 @@ private struct OverviewView: View {
         switch ca.severity {
         case .ok: return .green
         case .missing, .notInjected, .injectionMissing: return .orange
-        case .needsRepair: return .red
         }
     }
 
@@ -1046,14 +1103,84 @@ private struct OverviewView: View {
             if appState.selectedApp.targetType == .cliBinary {
                 Text("将删除当前 \(appState.selectedApp.displayName) 的修复目录及符号链接，并还原原始二进制文件（如有备份）。")
             } else {
-                Text("将删除当前 \(appState.selectedApp.displayName) 的解锁版应用及相关配置文件。")
+                Text("将删除当前 \(appState.selectedApp.displayName) 的本地配置与元数据（不触碰应用本体）。")
             }
         }
     }
 
-    private func patchedAppButton(label: String, disabled: Bool) -> some View {
+    /// 当前目标是否需要「生成 wrapper」（3.0.0 只剩 CLI 需要）。
+    private var needsPatch: Bool {
+        ProxyDeliveryMode.requiresProxyWrapper(app: appState.selectedApp)
+    }
+
+    /// 当前目标的版本是否还在支持范围内。判 false 时只能劝升级 ——
+    /// 3.0.0 不再提供 dylib 兜底。
+    private var isVersionSupported: Bool {
+        ProxyDeliveryMode.isSupported(app: appState.selectedApp)
+    }
+
+    /// appInfo 是否已经描述「当前选中的目标」。
+    ///
+    /// 切换目标时 appInfo 是异步刷新的，这一帧里它仍属于上一个应用：
+    /// 此时任何基于它的判断（版本、bundle id、路径）都会指向错误的对象，
+    /// 结果就是操作区先渲染一遍旧状态的按钮再跳变。宁可显示「读取中」。
+    private var isAppInfoCurrent: Bool {
+        guard let info = appState.appInfo else { return false }
+        switch appState.selectedApp.targetType {
+        case .appBundle:
+            return info.bundleIdentifier == appState.selectedApp.bundleIdentifier
+        case .cliBinary:
+            return true
+        }
+    }
+
+    /// 版本低于门槛时的说明：讲清"能不能升"和"为什么我们不管了"。
+    private var unsupportedVersionExplanation: String {
+        let version = appState.appInfo?.version ?? "未知"
+        if appState.selectedApp == .antigravityIDE {
+            return "当前 IDE 版本 \(version)：`http.proxy` 接管只在 2.10 及以上验证过。升级到 2.10+ 后点「启动应用」即可，不需要任何修复。"
+        }
+        return "当前版本 \(version)：Antigravity 从 2.39 起 Go 组件才会读环境变量代理。3.0.0 不再提供 dylib 注入兜底，请升级到 2.39+ 后再启动。"
+    }
+
+    /// 不同目标「为什么不需要修复」的原因不一样，说错了比不说更误导。
+    private var repairNotNeededExplanation: String {
+        let version = appState.appInfo?.version ?? "未知"
+        switch appState.selectedApp {
+        case .antigravityIDE:
+            return "IDE 的模型请求走 Electron 网络栈，不读环境变量；启动时会把 http.proxy 写进 IDE 的 settings.json（只影响该 IDE，不动系统代理），因此不需要 dylib 注入。版本 \(version) 已实机验证。"
+        default:
+            return "当前版本 \(version) 的模型请求直接读环境变量代理，点「启动应用」即可接入网关；dylib 注入只对 Gemini、CLI 工具和 2.39 以下的旧版本需要。"
+        }
+    }
+
+    /// 不需要修复时替代按钮位置的说明：解释「为什么这里没有修复按钮」，
+    /// 而不是让用户以为功能丢了。
+    private var repairNotNeededHint: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label("此版本无需修复", systemImage: "checkmark.seal.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.green)
+            Text(repairNotNeededExplanation)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.green.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.green.opacity(0.18), lineWidth: 1)
+        )
+    }
+
+    private func generateWrapperButton(label: String, disabled: Bool) -> some View {
         Button {
-            appState.patchOnly()
+            appState.generateWrapper()
         } label: {
             ButtonLabel(icon: "wrench", text: label)
                 .frame(maxWidth: .infinity)
@@ -1237,50 +1364,37 @@ private struct ProxyStatusInfo: View {
 private struct MitmToggleRow: View {
     @EnvironmentObject private var appState: LauncherAppState
 
-    private var isGemini: Bool { appState.selectedApp == .gemini }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 7) {
                 Circle()
-                    .fill(isGemini ? Color.secondary.opacity(0.5)
-                          : ((appState.proxyConfigDraft.mitm?.modelRoutingEnabled ?? false) ? Color.purple : Color.secondary.opacity(0.5)))
+                    .fill((appState.proxyConfigDraft.mitm?.modelRoutingEnabled ?? false) ? Color.purple : Color.secondary.opacity(0.5))
                     .frame(width: 6.5, height: 6.5)
 
-                Text(isGemini
-                     ? "不支持"
-                     : ((appState.proxyConfigDraft.mitm?.modelRoutingEnabled ?? false) ? "已开启" : "未开启"))
+                Text((appState.proxyConfigDraft.mitm?.modelRoutingEnabled ?? false) ? "已开启" : "未开启")
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(isGemini ? Color.secondary : Color.primary.opacity(0.85))
+                    .foregroundStyle(Color.primary.opacity(0.85))
 
                 Spacer(minLength: 4)
 
-                if isGemini {
-                    Text("独立通道")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                } else {
-                    Toggle("", isOn: Binding(
-                        get: { appState.proxyConfigDraft.mitm?.modelRoutingEnabled ?? false },
-                        set: { newValue in
-                            if appState.proxyConfigDraft.mitm != nil {
-                                appState.proxyConfigDraft.mitm?.modelRoutingEnabled = newValue
-                            } else {
-                                appState.proxyConfigDraft.mitm = .init(modelRoutingEnabled: newValue)
-                            }
-                            appState.saveProxyConfig()
+                Toggle("", isOn: Binding(
+                    get: { appState.proxyConfigDraft.mitm?.modelRoutingEnabled ?? false },
+                    set: { newValue in
+                        if appState.proxyConfigDraft.mitm != nil {
+                            appState.proxyConfigDraft.mitm?.modelRoutingEnabled = newValue
+                        } else {
+                            appState.proxyConfigDraft.mitm = .init(modelRoutingEnabled: newValue)
                         }
-                    ))
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
-                    .labelsHidden()
-                    .help("切换后会自动重启本地网关并生效")
-                }
+                        appState.saveProxyConfig()
+                    }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .labelsHidden()
+                .help("切换后会自动重启本地网关并生效")
             }
 
-            Text(isGemini
-                 ? "Gemini 为独立应用通道，无需模型映射"
-                 : "将 AI 接口请求重定向至本地转译代理，切换后自动重启网关生效")
+            Text("将 AI 接口请求重定向至本地转译代理，切换后自动重启网关生效")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

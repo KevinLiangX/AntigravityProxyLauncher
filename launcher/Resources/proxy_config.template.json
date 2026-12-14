@@ -1,6 +1,5 @@
 {
   "log_level": "warn",
-  "dylib_log_enabled": false,
   "proxy": {
     "host": "127.0.0.1",
     "port": 7897,
@@ -8,9 +7,5 @@
   },
   "mitm": {
     "model_routing_enabled": false
-  },
-  "fake_ip": {
-    "enabled": true,
-    "cidr": "198.18.0.0/15"
   }
 }

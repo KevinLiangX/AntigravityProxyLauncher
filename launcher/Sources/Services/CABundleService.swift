@@ -76,14 +76,12 @@ struct CABundleService {
 
     // MARK: - 补丁产物是否写死了 SSL_CERT_FILE
 
-    /// 补丁产物是否存在。
+    /// 是否已经有落盘产物。
+    ///
+    /// 3.0.0 里 App 目标完全不落盘（启动时注入），只有 CLI 有 wrapper，
+    /// 所以这个判断只对 CLI 有意义。
     private func patchedArtifactExists() -> Bool {
-        switch FileSystemPaths.activeApp.targetType {
-        case .appBundle:
-            return FileManager.default.fileExists(atPath: FileSystemPaths.patchedApp.path)
-        case .cliBinary:
-            return FileManager.default.fileExists(atPath: FileSystemPaths.patchedCLIWrapper.path)
-        }
+        FileManager.default.fileExists(atPath: FileSystemPaths.patchedCLIWrapper.path)
     }
 
     /// 补丁产物里的 `SSL_CERT_FILE` 注入情况。
@@ -94,24 +92,13 @@ struct CABundleService {
     ///  - **条件式**（CLI wrapper 先算张数再 export）：包残缺会自行跳过，不会毒化真实 HTTPS。
     private func patchedArtifactInjection() -> (injected: Bool, mode: CABundleStatus.InjectionMode) {
         let app = FileSystemPaths.activeApp
-        guard app.injectsProxyEnvironment else { return (false, .none) }
-
-        switch app.targetType {
-        case .appBundle:
-            let infoURL = FileSystemPaths.patchedApp.appendingPathComponent("Contents/Info.plist")
-            guard let dict = NSDictionary(contentsOf: infoURL) as? [String: Any],
-                  let env = dict["LSEnvironment"] as? [String: Any] else {
-                return (false, .unconditional)
-            }
-            return (env["SSL_CERT_FILE"] != nil, .unconditional)
-
-        case .cliBinary:
-            let wrapper = FileSystemPaths.patchedCLIWrapper
-            guard let text = try? String(contentsOf: wrapper, encoding: .utf8) else {
-                return (false, .conditional)
-            }
-            return (text.contains("SSL_CERT_FILE"), .conditional)
+        // App 目标不落盘（启动时注入），唯一的落盘注入点就是 CLI wrapper。
+        guard app.targetType == .cliBinary else { return (false, .none) }
+        let wrapper = FileSystemPaths.patchedCLIWrapper
+        guard let text = try? String(contentsOf: wrapper, encoding: .utf8) else {
+            return (false, .conditional)
         }
+        return (text.contains("SSL_CERT_FILE"), .conditional)
     }
 
     // MARK: - 重建合并信任库

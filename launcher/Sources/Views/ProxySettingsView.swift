@@ -179,7 +179,7 @@ struct ProxySettingsView: View {
                 icon: "cpu",
                 iconColor: .purple,
                 title: "功能与行为",
-                subtitle: "日志详细程度、模型映射开关与 FakeIP 隧道参数"
+                subtitle: "日志详细程度与模型映射开关"
             )
 
             VStack(spacing: 0) {
@@ -205,26 +205,6 @@ struct ProxySettingsView: View {
                         .help("切换后会自动重启本地网关并生效")
                 }
 
-                rowDivider
-
-                FormRow(title: "FakeIP 隧道", subtitle: "用 198.18.0.0/15 段承载域名级隧道，Electron 目标依赖它") {
-                    Toggle("", isOn: $appState.proxyConfigDraft.fakeIP.enabled)
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .labelsHidden()
-                }
-
-                if appState.proxyConfigDraft.fakeIP.enabled {
-                    rowDivider
-
-                    FormRow(title: "FakeIP 网段", subtitle: "CIDR 形式；与 Clash 的 fake-ip-filter 冲突时需自行调整") {
-                        TextField("198.18.0.0/15", text: $appState.proxyConfigDraft.fakeIP.cidr)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 12, design: .monospaced))
-                            .multilineTextAlignment(.trailing)
-                            .frame(width: 168)
-                    }
-                }
             }
             .padding(.horizontal, 14)
             .background(

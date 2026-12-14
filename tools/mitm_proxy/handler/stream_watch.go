@@ -29,9 +29,15 @@ import (
 //   - stall lines are the "network is bad / upstream went quiet" signal. One
 //     stall that recovers is a slow hop; a stall that runs until `stream end`
 //     with state=broken is what the IDE reports as a stream it never finishes.
-//   - broken + maxGap ≈ 60s + bytes > 0: the stream went silent and a hop on
-//     the egress path dropped it (idle timeout). Test another node or direct.
-//   - broken + maxGap small + dur ≈ 60s + many chunks: data flowed until the
+//   - broken + `lastChunk` (the silence after the final chunk) at whatever limit
+//     the egress path enforces: the stream stopped generating, stayed silent
+//     long enough to look idle, and a hop on that path closed the connection.
+//     This is the dominant failure and `lastChunk` is its signature — NOT
+//     `maxGap`, because the silence that gets a stream dropped happens after the
+//     last chunk, where no gap is ever measured. When the same silence shows up
+//     on every failure while `maxGap` stays small, the generation itself was
+//     healthy and the link has a fixed idle cap: test another node or direct.
+//   - broken + maxGap small + tail short + many chunks: data flowed until the
 //     upstream cut it (per-request wall-clock cap on the endpoint).
 //   - broken + bytes ≈ 0: the body died right after the headers.
 //   - state=clean: the stream finished normally; `dur` is the real generation
@@ -59,6 +65,17 @@ const (
 	// quiet for a while; 15s of silence is already worth knowing about, and
 	// anything near a minute is what gets connections dropped.
 	streamStallWarnAfter = 15 * time.Second
+
+	// streamIdleSuspectAfter is the silence length that makes a broken stream an
+	// idle kill rather than a plain transport failure.
+	//
+	// Twice the stall warning: below it, a slow hop is still the better
+	// explanation; above it, the stream has been silent long enough that a
+	// fixed idle cap on the egress path is the thing to look at. Measured on the
+	// 2026/12/06 log, the real failures landed at 50.07s ± 0.55s over 36 broken
+	// streams, spread over three different models — the cap belongs to the path,
+	// not to the model, and it is nowhere near the 15s a slow hop looks like.
+	streamIdleSuspectAfter = 2 * streamStallWarnAfter
 )
 
 // watchStream wraps a live response body so its lifetime is measurable.
@@ -187,7 +204,12 @@ func (w *streamWatch) finish(err error) {
 		w.dump = nil
 	}
 	bytes, chunks, maxGap := w.bytes, w.chunks, w.maxGap
-	lastAgo := time.Since(w.last)
+	// tail is the silence after the last chunk. A stream that stops generating
+	// and is then dropped never records a long maxGap — the silence sits after
+	// the final read, where no gap is measured — so this is the number that
+	// identifies an idle kill, and the only one worth classifying on.
+	tail := time.Since(w.last)
+	silence := max(maxGap, tail)
 	dur := time.Since(w.started)
 	w.mu.Unlock()
 
@@ -201,7 +223,7 @@ func (w *streamWatch) finish(err error) {
 		w.tag, w.path, w.status, w.reqBytes, bytes, chunks,
 		dur.Round(10*time.Millisecond),
 		maxGap.Round(10*time.Millisecond),
-		lastAgo.Round(10*time.Millisecond),
+		tail.Round(10*time.Millisecond),
 		state, detail)
 
 	switch {
@@ -212,15 +234,15 @@ func (w *streamWatch) finish(err error) {
 		return
 	case bytes == 0:
 		log.Printf("[%s] stream diagnosis: body ended before any chunk was forwarded", w.tag)
-	case maxGap >= 50*time.Second:
-		log.Printf("[%s] stream diagnosis: %v of silence before the drop — an idle timeout on the egress path is the first suspect (switch node or connect directly)",
-			w.tag, maxGap.Round(time.Second))
+	case silence >= streamIdleSuspectAfter:
+		log.Printf("[%s] stream diagnosis: %v without a byte before the connection was closed (longest inter-chunk gap %v, %d chunks) — an idle cap on the egress path is the first suspect: this link drops silent streams at a fixed limit, and a request that thinks for longer than that can never finish (switch node or connect directly)",
+			w.tag, tail.Round(time.Second), maxGap.Round(time.Second), chunks)
 	case chunks > 10:
 		log.Printf("[%s] stream diagnosis: data flowed for %v (maxGap %v) before the upstream cut it — suspect a per-request wall-clock cap on the endpoint",
 			w.tag, dur.Round(time.Second), maxGap.Round(time.Second))
 	default:
-		log.Printf("[%s] stream diagnosis: short stream (%d chunks in %v) ended with %q — treat as a transport failure",
-			w.tag, chunks, dur.Round(time.Second), detail)
+		log.Printf("[%s] stream diagnosis: short stream (%d chunks in %v) ended with %q after only %v of silence — no idle signature, treat as a transport failure",
+			w.tag, chunks, dur.Round(time.Second), detail, tail.Round(time.Second))
 	}
 }
 

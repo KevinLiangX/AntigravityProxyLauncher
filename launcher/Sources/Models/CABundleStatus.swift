@@ -13,13 +13,14 @@ import Foundation
 /// 第 2 种只能靠「重新修复」消除，所以必须在 UI 上主动提示，不能指望用户自己知道。
 struct CABundleStatus {
 
-    /// 补丁产物的注入方式。三者风险完全不同，不能只用"有没有 SSL_CERT_FILE"概括。
+    /// 落盘注入方式。3.0.0 只剩一种：CLI wrapper 里的条件注入。
+    ///
+    /// App 目标在启动瞬间注入（环境变量 / IDE 的 `http.proxy`），不写 Info.plist，
+    /// 所以历史上那个「LSEnvironment 无条件注入 → 包残缺就毒化全部 HTTPS」的坑
+    /// 已经不存在了。
     enum InjectionMode {
-        /// 该目标本来就不注入（Gemini 走 dylib 内联拦截，不经过 MITM 网关）
+        /// 没有落盘注入（App 目标，或 CLI 还没生成 wrapper）
         case none
-        /// 无条件注入：Info.plist 的 `LSEnvironment`，launchd 启动期强制生效、**不会自我跳过**。
-        /// 一旦包残缺，用户必然 x509 —— 只能靠重新修复。
-        case unconditional
         /// 条件注入：CLI wrapper 里先 `grep -c` 算张数再决定 export。
         /// 包残缺时会自行跳过，**不会毒化真实 HTTPS**，只是缺自签 CA。
         case conditional
@@ -30,8 +31,6 @@ struct CABundleStatus {
         case ok
         /// 包不完整，但注入是条件式的（或没有注入）——已安全回退，只是模型路由会缺 CA
         case notInjected
-        /// 包不完整，且补丁包**无条件**注入了路径：**必须重新修复**
-        case needsRepair
         /// 包完整，但补丁包没注入（典型成因：当初在包残缺时做的修复）
         case injectionMissing
         /// 包文件不存在（且该目标不依赖它）
@@ -66,12 +65,6 @@ struct CABundleStatus {
             // 该目标不依赖这个文件
             return isBundleValid ? .ok : .missing
 
-        case .unconditional:
-            // 还没打过补丁：没有"注入缺失"可言
-            guard patchedArtifactExists else { return .ok }
-            guard fileExists, isBundleValid else { return .needsRepair }
-            return injected ? .ok : .injectionMissing
-
         case .conditional:
             guard patchedArtifactExists else { return .ok }
             guard fileExists, isBundleValid else { return .notInjected }
@@ -82,7 +75,7 @@ struct CABundleStatus {
     /// 是否需要在首页挂提示
     var needsAttention: Bool {
         switch severity {
-        case .needsRepair, .notInjected, .injectionMissing: return true
+        case .notInjected, .injectionMissing: return true
         case .ok, .missing: return false
         }
     }
@@ -95,8 +88,6 @@ struct CABundleStatus {
             return "证书信任库不存在或不可用（该目标不依赖它）"
         case .notInjected:
             return "证书信任库不完整（\(certCount)/\(threshold) 张），已回退系统信任库"
-        case .needsRepair:
-            return "补丁包使用的是旧版证书配置（\(certCount)/\(threshold) 张），需重新修复"
         case .injectionMissing:
             return "信任库完整（\(certCount) 张），但补丁包未注入证书路径，重新修复可恢复"
         }
@@ -107,10 +98,6 @@ struct CABundleStatus {
         switch injectionMode {
         case .none:
             return "该目标不使用代理环境变量（无需注入）"
-        case .unconditional:
-            return injected
-                ? "Info.plist 的 LSEnvironment 无条件注入（包残缺会毒化全部 HTTPS）"
-                : "未注入 Info.plist"
         case .conditional:
             return injected
                 ? "CLI wrapper 条件注入（先校验张数再 export，包残缺会自行跳过）"

@@ -174,7 +174,6 @@ private struct CABundleStatusCard: View {
         switch status.severity {
         case .ok: return .green
         case .missing, .notInjected, .injectionMissing: return .orange
-        case .needsRepair: return .red
         }
     }
 
@@ -183,7 +182,6 @@ private struct CABundleStatusCard: View {
         case .ok: return "checkmark.shield.fill"
         case .missing: return "shield.slash"
         case .notInjected, .injectionMissing: return "exclamationmark.triangle.fill"
-        case .needsRepair: return "exclamationmark.octagon.fill"
         }
     }
 
@@ -239,10 +237,10 @@ private struct CABundleStatusCard: View {
                     .strokeBorder(LauncherTheme.subtleBorder, lineWidth: 1)
             )
 
-            if case .needsRepair = status.severity {
+            if case .injectionMissing = status.severity {
                 InlineBannerView(
                     style: .danger,
-                    message: "处理建议：先退出目标应用，点一次「修复应用」重打补丁，再「启动应用」。"
+                    message: "处理建议：先退出目标应用，点一次「生成 wrapper」，再启动。"
                 )
             }
         }

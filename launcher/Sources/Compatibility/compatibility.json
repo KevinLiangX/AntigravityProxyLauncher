@@ -2,22 +2,16 @@
   "schemaVersion": 1,
   "rules": [
     {
-      "minVersion": "0.1.0",
+      "minVersion": "2.39.0",
       "maxVersion": "99.99.99",
       "bundleIdentifier": "com.google.antigravity",
       "executableRelativePath": "Contents/MacOS/Antigravity"
     },
     {
-      "minVersion": "0.1.0",
+      "minVersion": "2.10.0",
       "maxVersion": "99.99.99",
       "bundleIdentifier": "com.google.antigravity-ide",
       "executableRelativePath": "Contents/MacOS/Electron"
-    },
-    {
-      "minVersion": "0.1.0",
-      "maxVersion": "99.99.99",
-      "bundleIdentifier": "com.google.GeminiMacOS",
-      "executableRelativePath": "Contents/MacOS/Gemini"
     },
     {
       "minVersion": "0.1.0",

@@ -92,14 +92,6 @@ enum FileSystemPaths {
         return URL(fileURLWithPath: path)
     }
 
-    static var patchedApp: URL {
-        if activeApp.targetType == .cliBinary {
-            return patchedCLIWrapper
-        }
-        return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Applications/\(activeApp.patchedName)", isDirectory: true)
-    }
-
     static var appSupportRoot: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/AntigravityProxy/\(activeApp.id)", isDirectory: true)
@@ -122,8 +114,6 @@ enum FileSystemPaths {
         case .antigravityIDE:
             return FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent("Library/Application Support/Antigravity IDE", isDirectory: true)
-        case .gemini:
-            return appSupportRoot.appendingPathComponent("Config", isDirectory: true)
         case .agy, .codex:
             return FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent(".config/antigravity", isDirectory: true)
@@ -193,18 +183,6 @@ enum FileSystemPaths {
         patchedCLIDir.appendingPathComponent(activeApp.patchedName)
     }
 
-    static var patchedCLIDylib: URL {
-        patchedCLIDir.appendingPathComponent("libAntigravityTun.dylib")
-    }
-
-    static var patchedCLIConfig: URL {
-        patchedCLIDir.appendingPathComponent("proxy_config.json")
-    }
-
-    static var patchedCLIEntitlements: URL {
-        patchedCLIDir.appendingPathComponent("entitlements.plist")
-    }
-
     static var requiredRuntimeDirectories: [URL] {
         var dirs: [URL] = [
             appSupportRoot,
@@ -225,59 +203,9 @@ enum FileSystemPaths {
         }
     }
 
-    static var bundledDylib: URL {
-        bundleResourceURL(named: "libAntigravityTun", withExtension: "dylib")
-            ?? launcherRoot.appendingPathComponent("Resources/libAntigravityTun.dylib")
-    }
-
-    static var bundledEntitlements: URL {
-        bundleResourceURL(named: "entitlements", withExtension: "plist")
-            ?? launcherRoot.appendingPathComponent("Resources/entitlements.plist")
-    }
-
     static var bundledProxyConfigTemplate: URL {
         bundleResourceURL(named: "proxy_config.template", withExtension: "json")
             ?? launcherRoot.appendingPathComponent("Resources/proxy_config.template.json")
     }
 
-    static var bundledGoogleOAuthClientConfig: URL {
-        bundleResourceURL(named: "google_oauth_client", withExtension: "json")
-            ?? launcherRoot.appendingPathComponent("Resources/google_oauth_client.json")
-    }
-
-    static var fallbackProxyRepoDylib: URL {
-        siblingProxyRepoRoot.appendingPathComponent("libAntigravityTun.dylib")
-    }
-
-    static var fallbackProxyRepoEntitlements: URL {
-        siblingProxyRepoRoot.appendingPathComponent("entitlements.plist")
-    }
-
-    static var legacyScriptsRoot: URL {
-        projectRoot.appendingPathComponent("legacy_scripts", isDirectory: true)
-    }
-
-    static var legacyScriptsDylib: URL {
-        legacyScriptsRoot.appendingPathComponent("libAntigravityTun.dylib")
-    }
-
-    static var legacyScriptsEntitlements: URL {
-        legacyScriptsRoot.appendingPathComponent("entitlements.plist")
-    }
-
-    static var runtimeDylibCandidates: [URL] {
-        [
-            bundledDylib,
-            legacyScriptsDylib,
-            fallbackProxyRepoDylib
-        ]
-    }
-
-    static var entitlementsCandidates: [URL] {
-        [
-            bundledEntitlements,
-            legacyScriptsEntitlements,
-            fallbackProxyRepoEntitlements
-        ]
-    }
 }

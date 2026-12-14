@@ -159,6 +159,12 @@ func roundTripWithRetry(tag string, r *http.Request, bodyBytes []byte, ctx *gopr
 	var lastErr error
 	clientCtx := r.Context() // 整个重试过程共用：判断"客户端是否还在等"
 	for attempt := 0; attempt <= maxRetries; attempt++ {
+		// 客户端已经放弃：再发一次只是白烧一次上游配额，还会把日志刷成一串 502。
+		// 首次尝试仍照发（请求刚到时取消与否存在竞态），重试则一律不再发。
+		if attempt > 0 && clientCtx.Err() != nil {
+			lastErr = fmt.Errorf("client canceled before attempt %d: %w", attempt+1, clientCtx.Err())
+			break
+		}
 		if attempt > 0 {
 			delay := passthroughRetryBaseDelay * time.Duration(attempt)
 			if spent := time.Since(start); spent+delay >= budget {
@@ -248,6 +254,9 @@ func roundTripWithRetry(tag string, r *http.Request, bodyBytes []byte, ctx *gopr
 			resp.Body.Close()
 			cancelAttempt() // 头尾都收完了，这时候取消才安全
 			lastErr = fmt.Errorf("API error (status %d)", resp.StatusCode)
+			if clientCtx.Err() != nil {
+				break
+			}
 			continue
 		}
 
@@ -258,6 +267,14 @@ func roundTripWithRetry(tag string, r *http.Request, bodyBytes []byte, ctx *gopr
 		cancelAttempt()
 		if readErr != nil {
 			lastErr = fmt.Errorf("truncated upstream response: %w", readErr)
+			// 这里曾经无条件 continue：context.Canceled 也被当成「可重试的上游故障」，
+			// 于是客户端早就走了，网关还在替它重试两轮，最后补一条 502 进日志。
+			// 实测一次会话攒出 100 条 /v1internal:listExperiments → 502，全是这个来源。
+			if !isRetryablePassthroughError(readErr) {
+				log.Printf("[%s] Passthrough %s: body read aborted, not retrying (%v)",
+					tag, r.URL.Path, lastErr)
+				break
+			}
 			continue
 		}
 
@@ -285,9 +302,20 @@ func roundTripWithRetry(tag string, r *http.Request, bodyBytes []byte, ctx *gopr
 // handler fallback. On exhausted attempts it surfaces a 502 instead of the
 // silent nil response that left the client staring at a dead upstream with no
 // feedback.
+// CanceledMarkerHeader 标记「这个 502 是客户端自己走掉造成的」。
+// / 回到 main.go 的 OnResponse 才能把它记成 RESP-CANCEL 而不是错误：
+// / 请求方从没看到过这个状态码，算进错误率只会淹没真实故障。
+const CanceledMarkerHeader = "X-AGL-Client-Canceled"
+
 func passthroughWithRetry(tag string, r *http.Request, bodyBytes []byte, ctx *goproxy.ProxyCtx, maxRetries int) (*http.Request, *http.Response) {
 	resp, err := roundTripWithRetry(tag, r, bodyBytes, ctx, maxRetries)
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			log.Printf("[%s] Passthrough aborted: client canceled (%v)", tag, err)
+			canceled := goproxy.NewResponse(r, "text/plain", http.StatusBadGateway, "Client canceled")
+			canceled.Header.Set(CanceledMarkerHeader, "1")
+			return r, canceled
+		}
 		log.Printf("[%s] Passthrough error: %v", tag, err)
 		return r, goproxy.NewResponse(r, "text/plain", http.StatusBadGateway, "Upstream error")
 	}

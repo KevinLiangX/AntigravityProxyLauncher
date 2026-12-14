@@ -334,6 +334,34 @@ final class LaunchService {
         return NSRunningApplication.runningApplications(withBundleIdentifier: identifier).first
     }
 
+    /// 原件（未修复版）当前是否在运行。
+    ///
+    /// 免修复直启起的是原件，所以「是否运行」不能靠修复版的 health 判断 ——
+    /// 那份检查看的是 `X_Unlocked.app`，对原件永远返回「未修复」。
+    func isOriginalAppRunning() -> Bool {
+        guard FileSystemPaths.activeApp.targetType == .appBundle else { return false }
+        return runningOriginalInstance(of: FileSystemPaths.targetApp) != nil
+    }
+
+    /// 关闭原件。先 terminate 让应用自己收尾，2 秒不退再强杀。
+    func stopOriginalApp() {
+        guard let app = runningOriginalInstance(of: FileSystemPaths.targetApp) else {
+            activeAppPID = nil
+            return
+        }
+        _ = app.terminate()
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline {
+            if runningOriginalInstance(of: FileSystemPaths.targetApp) == nil {
+                activeAppPID = nil
+                return
+            }
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.1))
+        }
+        app.forceTerminate()
+        activeAppPID = nil
+    }
+
     func launchOriginalApp() async throws {
         let config = NSWorkspace.OpenConfiguration()
         var env = ProcessInfo.processInfo.environment

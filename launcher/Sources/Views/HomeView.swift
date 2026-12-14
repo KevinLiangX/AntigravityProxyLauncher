@@ -146,7 +146,12 @@ private struct SidebarStatusFooter: View {
         }
         .background(.bar)
         .onAppear { refreshGateway() }
-        .onReceive(gatewayPoller) { _ in refreshGateway() }
+        .onReceive(gatewayPoller) { _ in
+            refreshGateway()
+            // 用户可能直接 Cmd+Q 或在 Dock 里退出：这里跟着刷一次，按钮才会从
+            // 「关闭应用」翻回「启动应用」，而不是一直停在运行中。
+            appState.refreshOriginalAppRunning()
+        }
     }
 
     private var gatewayLabel: String {
@@ -681,26 +686,18 @@ private struct OverviewView: View {
                 .foregroundStyle(.secondary)
 
             if appState.appInfo != nil {
-                if appState.status == .running {
-                    Button {
-                        appState.stopPatchedAppOnly()
-                    } label: {
-                        ButtonLabel(
-                            icon: "stop.circle",
-                            text: appState.selectedApp.targetType == .cliBinary ? "终止进程" : "关闭应用"
-                        )
-                        .frame(maxWidth: .infinity)
-                    }
-                    .dangerActionStyle()
-                    .disabled(appState.isRunningWorkflow)
-
-                    if needsPatch {
-                        patchedAppButton(label: "修复应用", disabled: appState.isRunningWorkflow || !proxyConnected)
-                    }
-                    cleanEnvironmentButton
-                } else if appState.selectedApp.targetType == .cliBinary {
-                    // CLI 仍依赖 wrapper 注入，保持「先修复再验证」的旧顺序。
-                    if appState.status == .patchedReady {
+                if appState.selectedApp.targetType == .cliBinary {
+                    // CLI：wrapper 注入是唯一通道，保持「先修复再验证」。
+                    if appState.status == .running {
+                        Button {
+                            appState.stopPatchedAppOnly()
+                        } label: {
+                            ButtonLabel(icon: "stop.circle", text: "终止进程")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .dangerActionStyle()
+                        .disabled(appState.isRunningWorkflow)
+                    } else if appState.status == .patchedReady {
                         Button {
                             appState.launchPatchedAppOnly()
                         } label: {
@@ -712,47 +709,74 @@ private struct OverviewView: View {
                     }
                     patchedAppButton(label: "修复应用", disabled: appState.isRunningWorkflow || !proxyConnected)
                     cleanEnvironmentButton
-                } else {
-                    // App 目标：主入口是免修复直启 —— 不写盘、不动签名，点一次就可用。
-                    // 「修复」降级为可选，只对 <2.39 或需要 FakeIP/SNI 的目标才有意义。
-                    Button {
-                        appState.launchUnpatchedWithGateway()
-                    } label: {
-                        ButtonLabel(icon: "play.circle.fill", text: "启动应用")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .successActionStyle()
-                    .disabled(appState.isRunningWorkflow || !proxyConnected)
-                    .help("启动时注入 HTTPS_PROXY 与 SSL_CERT_FILE，仅该进程走本地网关；不修改目标应用任何文件")
-
-                    if needsPatch {
-                        patchedAppButton(label: "修复应用", disabled: appState.isRunningWorkflow || !proxyConnected)
-                    } else {
-                        // 目标自己会读环境变量：把「修复」藏起来，只解释为什么不显示。
-                        repairNotNeededHint
-                    }
-
-                    // 只有「确实需要注入」的目标才给修复版入口：否则同一个应用给两个启动按钮，
-                    // 用户会以为其中一个才是"真的能用"的那个。
-                    if appState.status == .patchedReady && needsPatch {
+                } else if !needsPatch {
+                    // 免修复目标（≥2.39 的 Antigravity、以及 IDE）：启动/关闭都针对原件，
+                    // 不产生修复产物，所以这里既没有「修复」也没有「清理环境」——
+                    // 摆出来只会让用户以为必须先修一遍。
+                    if appState.originalAppRunning {
                         Button {
-                            appState.launchPatchedAppOnly()
+                            appState.stopOriginalApp()
                         } label: {
-                            ButtonLabel(icon: "shippingbox", text: "启动修复版")
+                            ButtonLabel(icon: "stop.circle", text: "关闭应用")
                                 .frame(maxWidth: .infinity)
                         }
-                        .secondaryActionStyle()
+                        .dangerActionStyle()
                         .disabled(appState.isRunningWorkflow)
-                        .help("启动已打过补丁的副本；仅当目标版本 <2.39 或需要 FakeIP/SNI 分流时才有必要")
+                        .help("关闭当前运行的原件（免修复直启起的就是它）")
+                    } else {
+                        Button {
+                            appState.launchUnpatchedWithGateway()
+                        } label: {
+                            ButtonLabel(icon: "play.circle.fill", text: "启动应用")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .successActionStyle()
+                        .disabled(appState.isRunningWorkflow || !proxyConnected)
+                        .help("启动时注入网关配置，仅该进程生效；不修改目标应用任何文件")
                     }
 
-                    cleanEnvironmentButton
+                    repairNotNeededHint
 
-                    // 用户不需要理解「修复」是干什么的：这条提示说明点主按钮就够了。
-                    Label("点「启动应用」即可，无需修复", systemImage: "checkmark.seal")
+                    // 免修复目标不产生修复产物，所以平时不摆「清理环境」；
+                    // 但 2.x 留下的修复副本可能还在盘上，只有它真的存在时才露出入口。
+                    if appState.status == .patchedReady || appState.status == .patchedAppOutdated {
+                        cleanEnvironmentButton
+                    }
+
+                    Label(appState.originalAppRunning ? "运行中：点「关闭应用」即可退出" : "点「启动应用」即可，无需修复",
+                          systemImage: "checkmark.seal")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .labelStyle(.titleAndIcon)
+                } else {
+                    // 需要 dylib 注入的目标（<2.39）：只有修复版这条路。
+                    if appState.status == .running {
+                        Button {
+                            appState.stopPatchedAppOnly()
+                        } label: {
+                            ButtonLabel(icon: "stop.circle", text: "关闭应用")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .dangerActionStyle()
+                        .disabled(appState.isRunningWorkflow)
+                    } else if appState.status == .patchedReady {
+                        Button {
+                            appState.launchPatchedAppOnly()
+                        } label: {
+                            ButtonLabel(icon: "play.circle.fill", text: "启动修复版")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .successActionStyle()
+                        .disabled(appState.isRunningWorkflow)
+                    }
+
+                    patchedAppButton(label: "修复应用", disabled: appState.isRunningWorkflow || !proxyConnected)
+                    cleanEnvironmentButton
+
+                    Text("该版本不读环境变量代理，必须先修复才能接入网关。")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             } else {
                 Text("安装目标应用后，这里会出现一键修复与启动入口。")

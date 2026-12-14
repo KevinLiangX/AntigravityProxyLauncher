@@ -46,6 +46,8 @@ final class LauncherAppState: ObservableObject {
     @Published var isActivated: Bool = false
     @Published var status: AppStatus = .targetAppMissing
     @Published var appInfo: AppInfo?
+    /// 免修复目标的原件是否在运行（决定操作区显示「启动应用」还是「关闭应用」）。
+    @Published var originalAppRunning: Bool = false
     @Published var workflowItems: [LaunchWorkflowItem] = LaunchWorkflowStep.allCases.map {
         LaunchWorkflowItem(id: $0, state: .pending, detail: nil)
     }
@@ -147,6 +149,7 @@ final class LauncherAppState: ObservableObject {
     func refreshStatusOnly(preservingError: Bool = true) {
         caBundleStatus = caBundleService.inspect()
         refreshAllAppStatuses()
+        originalAppRunning = launchService.isOriginalAppRunning()
 
         guard let app = appDetectionService.detectInstalledTargetApp() else {
             appInfo = nil
@@ -312,6 +315,34 @@ final class LauncherAppState: ObservableObject {
                     self.isRunningWorkflow = false
                     self.refreshStatusOnly()
                 }
+            }
+        }
+    }
+
+    /// 轻量刷新：只同步「原件是否在运行」。
+    ///
+    /// 不要在视图里 new 一个 LaunchService 来做这件事 —— 它的 init 会注册
+    /// `willTerminate` 观察者，每 8 秒 new 一次就是持续泄漏观察者。
+    func refreshOriginalAppRunning() {
+        let running = launchService.isOriginalAppRunning()
+        if running != originalAppRunning { originalAppRunning = running }
+    }
+
+    /// 关闭免修复直启起来的原件。与 stopPatchedAppOnly 分开：那个只认修复版副本，
+    /// 对原件永远"什么也没关"，用户会以为按钮坏了。
+    func stopOriginalApp() {
+        guard !isRunningWorkflow else { return }
+        isRunningWorkflow = true
+        appendLog("正在关闭 \(FileSystemPaths.activeApp.displayName)...")
+
+        Task {
+            try? await runBlocking { self.launchService.stopOriginalApp() }
+            let stillRunning = await MainActor.run { self.launchService.isOriginalAppRunning() }
+            await MainActor.run {
+                self.originalAppRunning = stillRunning
+                self.appendLog(stillRunning ? "关闭失败：进程仍在运行" : "应用已关闭")
+                self.isRunningWorkflow = false
+                self.refreshStatusOnly()
             }
         }
     }

@@ -218,7 +218,16 @@ func main() {
 	// Log response errors
 	proxy.OnResponse().DoFunc(func(resp *http.Response, ctx *goproxy.ProxyCtx) *http.Response {
 		if resp != nil && resp.StatusCode >= 400 {
-			log.Printf("[RESP-ERR] %s %s → %d", ctx.Req.Method, ctx.Req.URL.String(), resp.StatusCode)
+			// 客户端已经放弃的请求单独记：它从没看到这个状态码，算进错误率只会淹没真实故障。
+			// 判据以 handler 打的标记为准——goproxy 里 req 会被多次 clone，
+			// 用 ctx.Req.Context().Err() 判断并不可靠（实测标记前一律落进 RESP-ERR）。
+			if resp.Header.Get(handler.CanceledMarkerHeader) != "" {
+				resp.Header.Del(handler.CanceledMarkerHeader)
+				log.Printf("[RESP-CANCEL] %s %s → %d (client gone, excluded from errors)",
+					ctx.Req.Method, ctx.Req.URL.String(), resp.StatusCode)
+			} else {
+				log.Printf("[RESP-ERR] %s %s → %d", ctx.Req.Method, ctx.Req.URL.String(), resp.StatusCode)
+			}
 		}
 		return resp
 	})

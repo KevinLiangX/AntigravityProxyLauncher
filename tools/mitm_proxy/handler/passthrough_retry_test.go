@@ -111,9 +111,9 @@ func TestRoundTripWithRetry_DoesNotRetryCanceledControlRPC(t *testing.T) {
 // 对它返回 true。这正是"控制类 RPC 一次都不重试"的隐形陷阱。
 type headerTimeoutErr struct{}
 
-func (headerTimeoutErr) Error() string   { return "net/http: timeout awaiting response headers" }
-func (headerTimeoutErr) Timeout() bool   { return true }
-func (headerTimeoutErr) Temporary() bool { return true }
+func (headerTimeoutErr) Error() string     { return "net/http: timeout awaiting response headers" }
+func (headerTimeoutErr) Timeout() bool     { return true }
+func (headerTimeoutErr) Temporary() bool   { return true }
 func (headerTimeoutErr) Is(err error) bool { return err == context.DeadlineExceeded }
 
 // 先钉住这个陷阱本身：如果哪天 Go 改了语义，这个测试会先失败，而不是线上悄悄不成灾。
@@ -197,5 +197,75 @@ func TestRoundTripWithRetry_ControlRPC_ClientGoneDoesNotRetry(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("客户端已取消时不应重试，实际尝试 %d 次", calls)
+	}
+}
+
+// canceledBody 复刻「头部已到、读体时客户端已断开」：Chromium 侧那个 3s 预算
+// 用完之后 connection 就没了，ReadAll 返回 context.Canceled。
+type canceledBody struct{ err error }
+
+func (b canceledBody) Read([]byte) (int, error) { return 0, b.err }
+func (b canceledBody) Close() error             { return nil }
+
+// 这是一条回归测试：截断分支曾经无条件 continue，把 isRetryablePassthroughError
+// 的判据整个绕过去，于是客户端早就走了、网关还在替它重试两轮，最后补一条 502。
+// 实测一次会话攒出 100 条 /v1internal:listExperiments → 502。
+func TestRoundTripWithRetry_DoesNotRetryBodyReadCancel(t *testing.T) {
+	// 只测非流式：流式请求在头部到达时就已转发，不会走到读体这条路径。
+	for _, path := range []string{"/v1internal:listExperiments"} {
+		t.Run(path, func(t *testing.T) {
+			req := httptest.NewRequest("POST", "https://cloudcode-pa.googleapis.com"+path, strings.NewReader(`{}`))
+
+			calls := 0
+			ctx := &goproxy.ProxyCtx{RoundTripper: goproxy.RoundTripperFunc(func(r *http.Request, c *goproxy.ProxyCtx) (*http.Response, error) {
+				calls++
+				return &http.Response{
+					StatusCode: 200,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       canceledBody{err: context.Canceled},
+					Request:    r,
+				}, nil
+			})}
+
+			resp, err := roundTripWithRetry("Test", req, []byte(`{}`), ctx, passthroughMaxRetries)
+			if calls != 1 {
+				t.Fatalf("body read canceled by client must not be retried: attempts = %d, want 1", calls)
+			}
+			if err == nil {
+				t.Fatal("expected an error to propagate")
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("error must keep wrapping context.Canceled for the caller to classify, got %v", err)
+			}
+			if resp != nil {
+				t.Fatalf("no response should be forwarded when the read was truncated, got %+v", resp)
+			}
+		})
+	}
+}
+
+// 5xx 且客户端已断开时同样不该继续重试。
+func TestRoundTripWithRetry_DoesNotRetry5xxWhenClientGone(t *testing.T) {
+	req := httptest.NewRequest("POST", "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist", strings.NewReader(`{}`))
+	reqCtx, cancel := context.WithCancel(req.Context())
+	cancel() // 客户端已经走了
+	req = req.WithContext(reqCtx)
+
+	calls := 0
+	ctx := &goproxy.ProxyCtx{RoundTripper: goproxy.RoundTripperFunc(func(r *http.Request, c *goproxy.ProxyCtx) (*http.Response, error) {
+		calls++
+		return &http.Response{
+			StatusCode: 503,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader("")),
+			Request:    r,
+		}, nil
+	})}
+
+	if _, err := roundTripWithRetry("Test", req, []byte(`{}`), ctx, passthroughMaxRetries); err == nil {
+		t.Fatal("expected an error")
+	}
+	if calls > 1 {
+		t.Fatalf("canceled client must not be retried: attempts = %d, want <= 1", calls)
 	}
 }

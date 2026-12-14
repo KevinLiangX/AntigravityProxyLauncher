@@ -465,7 +465,10 @@ func IsModelRoutingEnabled() bool {
 		} `json:"mitm"`
 	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		return true
+		// 解析失败必须按"未启用"处理：以前返回 true，会让网关在配置损坏时
+		// 仍然宣称自己在做映射，排查时看到的是"映射开着但没有任何改写"。
+		log.Printf("[Config] proxy_config parse failed at %s, defaulting to passthrough: %v", configPath, err)
+		return false
 	}
 
 	if cfg.Mitm.ModelRoutingEnabled != nil {

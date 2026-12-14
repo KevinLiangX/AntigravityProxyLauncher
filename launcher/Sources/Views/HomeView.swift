@@ -696,24 +696,54 @@ private struct OverviewView: View {
 
                     patchedAppButton(label: "修复应用", disabled: appState.isRunningWorkflow || !proxyConnected)
                     cleanEnvironmentButton
-                } else if appState.status == .patchedReady {
+                } else if appState.selectedApp.targetType == .cliBinary {
+                    // CLI 仍依赖 wrapper 注入，保持「先修复再验证」的旧顺序。
+                    if appState.status == .patchedReady {
+                        Button {
+                            appState.launchPatchedAppOnly()
+                        } label: {
+                            ButtonLabel(icon: "play.circle.fill", text: "验证安装")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .successActionStyle()
+                        .disabled(appState.isRunningWorkflow)
+                    }
+                    patchedAppButton(label: "修复应用", disabled: appState.isRunningWorkflow || !proxyConnected)
+                    cleanEnvironmentButton
+                } else {
+                    // App 目标：主入口是免修复直启 —— 不写盘、不动签名，点一次就可用。
+                    // 「修复」降级为可选，只对 <2.39 或需要 FakeIP/SNI 的目标才有意义。
                     Button {
-                        appState.launchPatchedAppOnly()
+                        appState.launchUnpatchedWithGateway()
                     } label: {
-                        ButtonLabel(
-                            icon: "play.circle.fill",
-                            text: appState.selectedApp.targetType == .cliBinary ? "验证安装" : "启动应用"
-                        )
-                        .frame(maxWidth: .infinity)
+                        ButtonLabel(icon: "play.circle.fill", text: "启动应用")
+                            .frame(maxWidth: .infinity)
                     }
                     .successActionStyle()
-                    .disabled(appState.isRunningWorkflow)
+                    .disabled(appState.isRunningWorkflow || !proxyConnected)
+                    .help("启动时注入 HTTPS_PROXY 与 SSL_CERT_FILE，仅该进程走本地网关；不修改目标应用任何文件")
 
-                    patchedAppButton(label: "修复应用", disabled: appState.isRunningWorkflow || !proxyConnected)
-                    envDirectLaunchButton
-                } else {
-                    patchedAppButton(label: "修复应用", disabled: appState.isRunningWorkflow || !proxyConnected)
-                    envDirectLaunchButton
+                    patchedAppButton(label: "修复应用（可选）", disabled: appState.isRunningWorkflow || !proxyConnected)
+
+                    if appState.status == .patchedReady {
+                        Button {
+                            appState.launchPatchedAppOnly()
+                        } label: {
+                            ButtonLabel(icon: "shippingbox", text: "启动修复版")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .secondaryActionStyle()
+                        .disabled(appState.isRunningWorkflow)
+                        .help("启动已打过补丁的副本；仅当目标版本 <2.39 或需要 FakeIP/SNI 分流时才有必要")
+                    }
+
+                    cleanEnvironmentButton
+
+                    // 用户不需要理解「修复」是干什么的：这条提示说明点主按钮就够了。
+                    Label("点「启动应用」即可，无需修复", systemImage: "checkmark.seal")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .labelStyle(.titleAndIcon)
                 }
             } else {
                 Text("安装目标应用后，这里会出现一键修复与启动入口。")
@@ -1048,22 +1078,6 @@ private struct OverviewView: View {
             } else {
                 Text("将删除当前 \(appState.selectedApp.displayName) 的解锁版应用及相关配置文件。")
             }
-        }
-    }
-
-    /// 免修复直启：环境变量接网关，不改目标应用任何文件。
-    @ViewBuilder
-    private var envDirectLaunchButton: some View {
-        if appState.selectedApp.targetType == .appBundle {
-            Button {
-                appState.launchUnpatchedWithGateway()
-            } label: {
-                ButtonLabel(icon: "bolt.horizontal.circle", text: "免修复直启")
-                    .frame(maxWidth: .infinity)
-            }
-            .secondaryActionStyle()
-            .disabled(appState.isRunningWorkflow || !proxyConnected)
-            .help("不修改目标应用：启动时注入 HTTPS_PROXY 与 SSL_CERT_FILE，仅该进程走本地网关")
         }
     }
 

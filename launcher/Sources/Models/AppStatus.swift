@@ -55,9 +55,9 @@ enum AppStatus: Equatable {
         case .targetAppUnsupportedVersion(let version):
             return "当前版本 \(version) 不在兼容列表中。"
         case .targetAppInstalled:
-            return "可执行修复流程。"
+            return "已就绪：点「启动应用」即可接入网关，无需修复。"
         case .patchedAppMissing:
-            return "尚未生成修复版。"
+            return "尚未生成修复版；免修复直启同样可用。"
         case .patchedAppOutdated:
             return "检测到原版已更新，需要重新修复。"
         case .patching:

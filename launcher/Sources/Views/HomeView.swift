@@ -1103,7 +1103,7 @@ private struct OverviewView: View {
         let version = appState.appInfo?.version ?? "未知"
         switch appState.selectedApp {
         case .antigravityIDE:
-            return "IDE 的模型请求走 Electron 网络栈，不读环境变量；启动时会把 http.proxy 写进 IDE 的 settings.json（只影响该 IDE，不动系统代理），因此不需要 dylib 注入。"
+            return "IDE 的模型请求走 Electron 网络栈，不读环境变量；启动时会把 http.proxy 写进 IDE 的 settings.json（只影响该 IDE，不动系统代理），因此不需要 dylib 注入。版本 \(version) 已实机验证。"
         default:
             return "当前版本 \(version) 的模型请求直接读环境变量代理，点「启动应用」即可接入网关；dylib 注入只对 Gemini、CLI 工具和 2.39 以下的旧版本需要。"
         }

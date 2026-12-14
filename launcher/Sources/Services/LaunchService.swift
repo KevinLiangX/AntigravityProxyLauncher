@@ -296,6 +296,22 @@ final class LaunchService {
         case .manualRequired, .failed:
             LauncherLogger.warn("IDE 代理设置未生效：\(outcome.message)")
         }
+
+        // 写完不等于生效：启动后从网关日志里找「只有 IDE 会连」的主机来确认。
+        // 拿不到证据就报「未知」，不报失败——瞬时连接没法用采样判死。
+        let logURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/antigravity/mitm_proxy.log")
+        let offset = IDEProxySettingsService.logSize(logURL)
+        Task.detached(priority: .utility) {
+            switch IDEProxySettingsService.confirmRoutingViaLog(logURL: logURL, offsetBeforeLaunch: offset) {
+            case .some(true):
+                LauncherLogger.info("IDE 已确认走本地网关")
+            case .none:
+                LauncherLogger.info("IDE 路由未自动确认（无 IDE 独有主机流量），可手动核对网关日志")
+            default:
+                break
+            }
+        }
     }
 
     /// 网关可达性检测：优先读 /__agl/health（能顺带确认网关是新版本），

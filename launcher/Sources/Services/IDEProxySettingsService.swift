@@ -29,6 +29,9 @@ enum IDEProxySettingsService {
         let message: String
     }
 
+    /// 实机验证过「写这三行就够」的 IDE 版本（session.setProxy 机制来源见 ProxyDeliveryMode）。
+    static let verifiedMinVersion = "2.10.0"
+
     static let proxyKey = "http.proxy"
     static let proxySupportKey = "http.proxySupport"
     static let strictSSLKey = "http.proxyStrictSSL"
@@ -131,6 +134,57 @@ enum IDEProxySettingsService {
             return Outcome(status: .applied, message: "已移除 IDE 代理设置")
         } catch {
             return Outcome(status: .failed("写入失败: \(error.localizedDescription)"), message: "写入 IDE 设置失败")
+        }
+    }
+
+    /// 启动后确认：网关日志里是否出现了「只有 IDE 会连」的主机。
+    ///
+    /// 为什么不用 lsof 查 18081：IDE 走 Chromium Network Helper，连接是瞬时的，
+    /// 采样十几轮都抓不到（实测 12 次全空），拿它判定必然误报。网关日志才是证据源。
+    ///
+    /// 返回 nil = 无法判定（日志里既没看到 IDE 主机，也没看到模型流量），
+    /// 调用方应当报「未知」而不是「失败」。只认「确认」与「未知」，不猜失败。
+    static func confirmRoutingViaLog(
+        logURL: URL,
+        offsetBeforeLaunch: UInt64,
+        timeout: TimeInterval = 25
+    ) -> Bool? {
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            if let delta = readLogTail(logURL, from: offsetBeforeLaunch),
+               ideOnlyHosts.contains(where: { delta.contains($0) }) {
+                return true
+            }
+            Thread.sleep(forTimeInterval: 2)
+        } while Date() < deadline
+        return nil
+    }
+
+    /// 只有 IDE 会请求、主 App 不会碰的主机。
+    private static let ideOnlyHosts = [
+        "antigravity-ide-auto-updater",
+        "open-vsx.org",
+        "marketplace.visualstudio.com"
+    ]
+
+    static func logSize(_ url: URL) -> UInt64 {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? NSNumber else { return 0 }
+        return size.uint64Value
+    }
+
+    private static func readLogTail(_ url: URL, from offset: UInt64) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        // 日志可能被轮转或截断：offset 超出文件大小时从头读一段，避免漏判。
+        let size = logSize(url)
+        let start: UInt64 = offset <= size ? offset : (size > 64 * 1024 ? size - 64 * 1024 : 0)
+        do {
+            try handle.seek(toOffset: start)
+            let data = handle.readDataToEndOfFile()
+            return String(decoding: data, as: UTF8.self)
+        } catch {
+            return nil
         }
     }
 

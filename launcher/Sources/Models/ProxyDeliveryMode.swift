@@ -15,7 +15,14 @@ import Foundation
 /// 判据集中在这里，避免 UI 与 PatchService 各写一份版本比较而漂移。
 enum ProxyDeliveryMode {
     /// 从哪个版本开始，Go 的 language_server 会按 环境变量 → scutil → 直连 解析代理。
+    ///
+    /// 只对 **Antigravity / Antigravity IDE（主 App 线）** 有效。另一条产品线的编号是
+    /// 独立体系（IDE 当前 2.10.0），拿这张表去套会把 2.10 误判成「低于 2.39、必须修复」。
     static let environmentOnlyMinVersion = (major: 2, minor: 39)
+
+    /// Antigravity IDE（VS Code 分支）自哪个版本起验证过 `http.proxy` 可接管模型请求。
+    /// 更早的构建没有实机验证，按「需要修复」处理，留 dylib 这条退路。
+    static let ideProxySettingsMinVersion = (major: 2, minor: 10)
 
     /// "2.40.0" → (2, 40)；无法解析时返回 nil。
     static func majorMinor(_ raw: String) -> (major: Int, minor: Int)? {
@@ -53,10 +60,17 @@ enum ProxyDeliveryMode {
                 return true
             case .antigravityIDE:
                 // IDE 是 VS Code 分支：模型请求走 Electron/Chromium 网络栈，
-                // 不读 HTTPS_PROXY（实测无效），但认 VS Code 的 http.proxy 设置。
-                // 因此它既不需要 dylib，也不需要环境变量，改的是 settings.json
-                // （见 IDEProxySettingsService）。
-                return false
+                // 不读 HTTPS_PROXY（实测无效），但认 VS Code 的 http.proxy 设置
+                // （session.setProxy，VS Code 1.30 起就有）。因此它既不需要 dylib，
+                // 也不需要环境变量，改的是 settings.json（见 IDEProxySettingsService）。
+                //
+                // 但「认不认」这件事只在验证过的版本上成立：给不出可信结论时保留修复入口，
+                // 让用户有退路，而不是点了启动发现 IDE 静默地走直连。
+                let ideVersion = version ?? installedVersion(of: FileSystemPaths.targetApp)
+                guard let ideVersion,
+                      let parsed = majorMinor(ideVersion) else { return true }
+                let minimum = ideProxySettingsMinVersion
+                return (parsed.major, parsed.minor) < (minimum.major, minimum.minor)
             case .antigravity:
                 let resolved = version ?? installedVersion(of: FileSystemPaths.targetApp)
                 guard let resolved else {

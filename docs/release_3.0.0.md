@@ -157,6 +157,62 @@ http=200  →  data: {"response":{"candidates":[{"content":{"parts":[{"text":"Hi
 随便聊聊天气（model 带 @strong）→ tier=strong  reason=explicit
 ```
 
+## Antigravity IDE：走 `http.proxy`，不用 dylib
+
+IDE 是 VS Code 分支，注入口和主 App 完全不同：
+
+| 目标 | 认什么 | 实测 |
+|---|---|---|
+| Antigravity 主 App | `HTTPS_PROXY` 环境变量（Go language_server） | ✅ |
+| Antigravity IDE | VS Code `http.proxy` 设置（Electron/Chromium `session.setProxy`） | ✅ |
+
+把 `HTTPS_PROXY` 给 IDE，网关**零连接**（Chromium 不读该变量）。反过来给它
+`http.proxy` 就能接管。启动器因此对 IDE 只做一件事：合并写入三行。
+
+```json
+"http.proxy": "http://127.0.0.1:18081",
+"http.proxySupport": "override",
+"http.proxyStrictSSL": false
+```
+
+- 位置：`~/Library/Application Support/Antigravity IDE/User/settings.json`
+- 备份：首次写入前的快照存为 `settings.json.agl.bak`
+- 幂等：已是目标值就不再改写
+- 含注释等非严格 JSON 时**不改写**，改为提示手动加入三行
+- 回滚：优先只删这三个键（保住用户之后的编辑），解析失败才回落整文件备份
+
+`proxyStrictSSL: false` 是明确取舍：Chromium 不认 `SSL_CERT_FILE` / `NODE_EXTRA_CA_CERTS`，
+要用网关的 MITM 只能关校验。范围是「该 IDE 进程的所有 HTTPS」；因为代理只在
+`127.0.0.1` 可达，风险面限于本机进程。换成系统钥匙串信任会影响整机，未采用。
+
+### 版本判据
+
+两条产品线的版本号**不能互相比较**：
+
+```
+Antigravity   2.40.0  → 阈值 (2, 39)：≥ 即免注入
+Antigravity IDE 2.10.0 → 阈值 (2, 10)：≥ 走 settings.json
+```
+
+拿主 App 的表去套 IDE 会把 2.10 判成「低于 2.39、必须修复」——这是实测踩过的误判。
+所以 `ProxyDeliveryMode` 里两条线各用各的阈值；版本读不到时判为「需要修复」，
+保留 dylib 这条退路，而不是点了启动发现模型静默走直连。
+
+### 生效确认
+
+不用 lsof 查端口：IDE 走 Chromium Network Helper，连接是瞬时的，12 轮采样全空，
+拿它判定必然误报。改为读网关日志增量，找只有 IDE 会连的主机
+（`antigravity-ide-auto-updater` / `open-vsx.org` / `marketplace.visualstudio.com`）：
+
+- 命中 → 记 `IDE 已确认走本地网关`
+- 没命中 → 记「未自动确认」，**不报失败**（只认确认与未知，不猜失败）
+
+手动核对：
+
+```bash
+tail -f ~/.config/antigravity/mitm_proxy.log | grep -iE "cloudcode|LLMRouter"
+```
+
 ## 已知限制
 
 - **Chromium 侧不进网关**：它读系统代理（7897），所以 UI 里的模型目录不是「窗口改写后」的视图；

@@ -732,7 +732,9 @@ private struct OverviewView: View {
                         repairNotNeededHint
                     }
 
-                    if appState.status == .patchedReady {
+                    // 只有「确实需要注入」的目标才给修复版入口：否则同一个应用给两个启动按钮，
+                    // 用户会以为其中一个才是"真的能用"的那个。
+                    if appState.status == .patchedReady && needsPatch {
                         Button {
                             appState.launchPatchedAppOnly()
                         } label: {

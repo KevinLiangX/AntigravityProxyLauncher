@@ -12,6 +12,17 @@ DERIVED_BASE="$HOME/Library/Developer/Xcode/DerivedData"
 
 echo "=== Building AntigravityProxyLauncher v${VERSION} ==="
 
+# --- Step 0: 同步 Xcode 工程 ---
+# launcher/project.yml 是唯一事实来源，*.xcodeproj 被 .gitignore 忽略。
+# 新增/删除源文件后必须重新生成：否则 xcodebuild 拿着旧文件列表照样 BUILD SUCCEEDED，
+# 却编出一个「成功但内容过期」的包（实测踩过：新源文件没编进去，UI 还是上一版）。
+if command -v xcodegen >/dev/null 2>&1; then
+  echo "[0/5] xcodegen generate（project.yml → .xcodeproj）"
+  (cd "$PROJECT_DIR" && xcodegen generate --quiet)
+else
+  echo "[0/5] 未安装 xcodegen，沿用现有 .xcodeproj（新增源文件需手动登记到工程）"
+fi
+
 # --- Step 1: Build dylib (universal) ---
 echo "[1/5] Building libAntigravityTun.dylib (universal)..."
 cd "$DYLIB_DIR"

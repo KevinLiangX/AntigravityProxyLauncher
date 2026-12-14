@@ -104,6 +104,59 @@ Verify return code: 0 (ok)
 http=200  →  data: {"response":{"candidates":[{"content":{"parts":[{"text":"Hi"}] ...
 ```
 
+## 档位路由（routing_signals 接线）
+
+`llm_router` 原先只会按**关键词**猜用户在说什么；3.0.0 起先读**结构事实**，判断不了才退回关键词。
+
+判定顺序（越硬越靠前，命中即不再往下猜）：
+
+| 顺序 | 信号 | 档位 | 说明 |
+|---|---|---|---|
+| 1 | 模型名后缀 `@tier` / `X-Route-Tier` | 指定值 | 客户端说了算 |
+| 2 | 请求里有 image part | `vision` | 视觉模型是唯一选项 |
+| 3 | 请求体估算 token ≥ 60000 | `long` | 装不进普通窗口 |
+| 4 | 范围词（整个/全部/everywhere…）、数量词+名词 | `long` | 「这活要扫全库」 |
+| 5 | 设计词（架构/重构/并发/权衡…） | `strong` | |
+| 6 | 琐碎词（格式化/加注释/rename…） | `cheap` | 刻意严进，误降级代价高 |
+| 7 | 排障词（报错/崩溃/为什么…） | `mid` | |
+| 8 | 都没有 | `mid` | 宁可多花钱不降级 |
+
+配置方式：给 `llm_router.rules` 里的规则加 `"tier"` 字段（与 `keywords` 互斥），按档位命中：
+
+```json
+"llm_router": {
+  "default_provider_id": "local-vllm",
+  "default_model": "杭州DeepSeek1017",
+  "rules": [
+    { "tier": "long",   "target_provider_id": "local-vllm", "target_model": "杭州DeepSeek1017", "enabled": true },
+    { "tier": "strong", "target_provider_id": "local-vllm", "target_model": "北京DeepSeek1017", "enabled": true },
+    { "keywords": ["重构"], "target_provider_id": "local-vllm", "target_model": "杭州DeepSeek1017", "enabled": true }
+  ]
+}
+```
+
+没有 `tier` 规则的配置**行为完全不变**：档位判定只在规则 `target_provider_id` 为 `llm_router`
+时才会发生，其余请求连信号都不抽取。
+
+每次决策都能解释，日志里带档位与命中原因：
+
+```
+[LLMRouter] Signals: tier=long reason=scope:整个 tokens=33 turns=1 image=false tools=false
+[LLMRouter] Tier match "long" -> provider=local-vllm model=杭州DeepSeek1017
+
+[LLMRouter] Signals: tier=cheap reason=trivial:格式化 tokens=31 turns=1 ...
+[LLMRouter] Signals: tier=strong reason=explicit tokens=27 turns=1 ...     ← 模型名 @strong
+```
+
+隔离环境实测四条路径（`http=200`，真实转译）：
+
+```
+把整个仓库的日志统一改一遍      → tier=long    reason=scope:整个
+这个架构设计怎么权衡一致性和性能  → tier=strong  reason=design:架构
+帮我格式化一下这个函数          → tier=cheap   reason=trivial:格式化
+随便聊聊天气（model 带 @strong）→ tier=strong  reason=explicit
+```
+
 ## 已知限制
 
 - **Chromium 侧不进网关**：它读系统代理（7897），所以 UI 里的模型目录不是「窗口改写后」的视图；

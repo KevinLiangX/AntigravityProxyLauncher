@@ -51,11 +51,15 @@ type RoutingRule struct {
 
 // LLMRouterRule defines a keyword-based routing rule within the LLMRouter.
 type LLMRouterRule struct {
-	Keywords         []string `json:"keywords"`
-	MatchMode        string   `json:"match_mode,omitempty"` // "any" (default) or "all"
-	TargetModel      string   `json:"target_model"`
-	TargetProviderID string   `json:"target_provider_id"`
-	Enabled          bool     `json:"enabled"`
+	Keywords  []string `json:"keywords"`
+	MatchMode string   `json:"match_mode,omitempty"` // "any" (default) or "all"
+	// Tier 让规则按"结构事实档位"命中，而不是按关键词。
+	// 取值见 routing_signals.go 的 RouteTier：cheap / mid / strong / long / vision。
+	// 与 Keywords 互斥：带 Tier 的规则不参与关键词匹配。
+	Tier             string `json:"tier,omitempty"`
+	TargetModel      string `json:"target_model"`
+	TargetProviderID string `json:"target_provider_id"`
+	Enabled          bool   `json:"enabled"`
 }
 
 // LLMRouterConfig holds the LLMRouter configuration.
@@ -176,6 +180,30 @@ func (c *RoutingConfig) ResolveLLMRouterTarget(rule *RoutingRule, bodyBytes []by
 	// Only match against the LATEST user message to avoid false triggers from
 	// historical conversation context (e.g. a past message mentioning "CSS" or
 	// "前端" would otherwise route all subsequent requests to hy3).
+	// 先按"结构事实"判定档位：显式档位 > 图片 > 上下文超窗 > 范围词/设计词/琐碎词。
+	// 这些是请求本身能读到的确定信息，比关键词猜测可靠，因此排在关键词路由之前。
+	sig := ExtractRouteSignals(bodyBytes, format)
+	// 模型名后缀（如 `claude-sonnet-5-5@strong`）是客户端显式指定档位，
+	// 优先级高于任何自动判定，所以要在分类前塞进信号里。
+	if modelName := extractModelName(bodyBytes); modelName != "" {
+		if _, tier := ParseExplicitTier(modelName, nil); tier != "" {
+			sig.ExplicitTier = tier
+		}
+	}
+	decision := ClassifyRoute(sig)
+	log.Printf("[LLMRouter] Signals: tier=%s reason=%s tokens=%d turns=%d image=%t tools=%t",
+		decision.Tier, decision.Reason, sig.InputTokens, sig.HistoryTurns, sig.HasImage, sig.HasToolUse)
+	if tierRule := c.FindLLMRouterTierMatch(string(decision.Tier)); tierRule != nil {
+		if tierRule.TargetProviderID == GeminiBuiltinProviderID && format != "gemini" {
+			log.Printf("[LLMRouter] Tier rule %q targets %s (IDE-only), skipping for %s-format request",
+				decision.Tier, GeminiBuiltinProviderID, format)
+		} else {
+			log.Printf("[LLMRouter] Tier match %q -> provider=%s model=%s",
+				decision.Tier, tierRule.TargetProviderID, tierRule.TargetModel)
+			return tierRule.TargetProviderID, tierRule.TargetModel
+		}
+	}
+
 	content := ExtractLatestUserContent(bodyBytes, format)
 	log.Printf("[LLMRouter] Resolving target from latest user message, length=%d", len(content))
 	if matched := c.FindLLMRouterMatch(content); matched != nil {

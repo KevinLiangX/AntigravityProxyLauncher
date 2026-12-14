@@ -710,10 +710,10 @@ private struct OverviewView: View {
                     .disabled(appState.isRunningWorkflow)
 
                     patchedAppButton(label: "修复应用", disabled: appState.isRunningWorkflow || !proxyConnected)
-                    cleanEnvironmentButton
+                    envDirectLaunchButton
                 } else {
                     patchedAppButton(label: "修复应用", disabled: appState.isRunningWorkflow || !proxyConnected)
-                    cleanEnvironmentButton
+                    envDirectLaunchButton
                 }
             } else {
                 Text("安装目标应用后，这里会出现一键修复与启动入口。")
@@ -1048,6 +1048,22 @@ private struct OverviewView: View {
             } else {
                 Text("将删除当前 \(appState.selectedApp.displayName) 的解锁版应用及相关配置文件。")
             }
+        }
+    }
+
+    /// 免修复直启：环境变量接网关，不改目标应用任何文件。
+    @ViewBuilder
+    private var envDirectLaunchButton: some View {
+        if appState.selectedApp.targetType == .appBundle {
+            Button {
+                appState.launchUnpatchedWithGateway()
+            } label: {
+                ButtonLabel(icon: "bolt.horizontal.circle", text: "免修复直启")
+                    .frame(maxWidth: .infinity)
+            }
+            .secondaryActionStyle()
+            .disabled(appState.isRunningWorkflow || !proxyConnected)
+            .help("不修改目标应用：启动时注入 HTTPS_PROXY 与 SSL_CERT_FILE，仅该进程走本地网关")
         }
     }
 

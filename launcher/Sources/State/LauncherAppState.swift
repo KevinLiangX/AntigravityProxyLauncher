@@ -286,6 +286,36 @@ final class LauncherAppState: ObservableObject {
         }
     }
 
+    /// 免修复直启：不写盘、不动签名，只在启动瞬间用环境变量把目标接到本地网关。
+    /// 这是「用户只点一次启动」的那条路 —— 修复版只是可选加速项，不再是前置条件。
+    func launchUnpatchedWithGateway() {
+        guard !isRunningWorkflow else { return }
+        isRunningWorkflow = true
+        appendLog("免修复直启：准备通过环境变量接入本地网关...")
+        status = .launching
+
+        Task {
+            do {
+                let note = try await launchService.launchOriginalAppWithGatewayEnvironment(settings: settingsDraft)
+                await MainActor.run {
+                    self.appendLog(note)
+                    self.appendLog("启动成功！模型映射已生效，目标应用未被修改。")
+                    self.status = .running
+                    self.isRunningWorkflow = false
+                    self.refreshStatusOnly()
+                }
+            } catch {
+                await MainActor.run {
+                    self.appendLog("免修复直启失败: \(error.localizedDescription)")
+                    LauncherLogger.error("Env-only launch failed: \(error)")
+                    self.status = .error("免修复直启失败: \(error.localizedDescription)")
+                    self.isRunningWorkflow = false
+                    self.refreshStatusOnly()
+                }
+            }
+        }
+    }
+
     func stopPatchedAppOnly() {
         guard !isRunningWorkflow else { return }
 

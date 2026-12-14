@@ -53,6 +53,16 @@ final class LaunchService {
         }
     }
 
+    /// 本地网关端口与「绝不进网关」的旁路网段。
+    /// aTrust / Tailscale 的内网段必须在这里：否则环境变量代理会把内网流量也卷进网关，
+    /// 表现是 VPN 断连、`2.0.0.1` 之类的地址不可达。
+    static let gatewayPort = "18081"
+    static let gatewayBypassList = [
+        "127.0.0.1", "localhost", "::1",
+        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+        "100.64.0.0/10", "2.0.0.1/32", "*.local"
+    ].joined(separator: ",")
+
     func launchPatchedApp(settings: AppSettings? = nil) async throws -> String? {
         // CLI targets: run a smoke test, return version output
         if FileSystemPaths.activeApp.targetType == .cliBinary {
@@ -194,6 +204,103 @@ final class LaunchService {
             _ = try? CommandRunner.run("/usr/bin/xattr", ["-cr", executablePath])
             _ = try? CommandRunner.run("/bin/chmod", ["+x", executablePath])
         }
+    }
+
+    /// 免修复直启：不改任何文件、不动签名，只在启动的这一刻把原版 App 接到本地网关上。
+    ///
+    /// 依据（已在 2.40.0 原件上验证）：`language_server` 是 Go 程序，代理解析顺序是
+    /// **环境变量 → scutil 系统代理 → 直连**。Electron 主进程与它派生的 Go 子进程都继承
+    /// 启动时的环境，所以 env 一旦写进去就精确压过系统代理，作用域仅这一个 App ——
+    /// 不需要 dylib、不需要 FakeIP、不需要改 hosts、不需要系统代理。
+    ///
+    /// 三个变量各司其职：
+    ///   HTTPS_PROXY/HTTP_PROXY → 模型请求进 18081
+    ///   NO_PROXY              → 本机/内网/aTrust/Tailscale 段绝不进网关
+    ///   SSL_CERT_FILE         → 网关 MITM 的信任库（替换语义，必须是系统根 + 网关 CA）
+    ///
+    /// 返回一句可直接写进日志的说明；网关不可达时抛错，由调用方决定是否回退普通启动。
+    func launchOriginalAppWithGatewayEnvironment(settings: AppSettings? = nil) async throws -> String {
+        let activeApp = FileSystemPaths.activeApp
+        guard activeApp.targetType == .appBundle else {
+            throw LaunchError.appBundleLaunchFailed("免修复直启只支持 App 类型目标")
+        }
+
+        let bundleURL = FileSystemPaths.targetApp
+        guard FileManager.default.fileExists(atPath: bundleURL.path) else {
+            throw LaunchError.appBundleLaunchFailed("目标应用不存在: \(bundleURL.path)")
+        }
+
+        // 同一 bundle 已有实例时必须先退出：macOS 会把启动请求转给旧实例，
+        // 而旧实例没有这套环境变量，用户会以为「点了没反应」。
+        if let running = runningOriginalInstance(of: bundleURL), running.processIdentifier != activeAppPID {
+            throw LaunchError.appBundleLaunchFailed("目标应用已在运行（未接入网关），请先关闭再启动")
+        }
+
+        if let unhealthy = await gatewayUnreachableReason() {
+            throw LaunchError.appBundleLaunchFailed(unhealthy)
+        }
+
+        var env = ProcessInfo.processInfo.environment
+        // 继承来的代理变量一律清掉再重设：残留的 ALL_PROXY / 小写变体
+        // 会让 Go 走与这里不一致的链路，排查时极难定位。
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",
+                    "DYLD_INSERT_LIBRARIES"] {
+            env.removeValue(forKey: key)
+        }
+        for (key, value) in activeApp.environmentVariables {
+            env[key] = value
+        }
+        env["NO_PROXY"] = Self.gatewayBypassList
+
+        // SSL_CERT_FILE 是替换语义：只放网关 CA 会让 oauth2.googleapis.com 等真实站点全部
+        // 校验失败。拿不到系统根时宁可不设，让 Go 回退系统信任库。
+        if let combinedCAPath = ensureCombinedCABundle() {
+            env["SSL_CERT_FILE"] = combinedCAPath
+        }
+        let goproxyCAPath = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/antigravity/goproxy_ca.pem").path
+        if FileManager.default.fileExists(atPath: goproxyCAPath) {
+            env["NODE_EXTRA_CA_CERTS"] = goproxyCAPath
+        }
+
+        let config = NSWorkspace.OpenConfiguration()
+        config.arguments = activeApp.launchArguments
+        config.environment = env
+        config.createsNewApplicationInstance = true
+        config.promptsUserIfNeeded = false
+
+        do {
+            let app = try await NSWorkspace.shared.openApplication(at: bundleURL, configuration: config)
+            self.activeAppPID = app.processIdentifier
+            let proxy = activeApp.environmentVariables["HTTPS_PROXY"] ?? "未设置"
+            return "免修复直启：已注入 HTTPS_PROXY=\(proxy)，SSL_CERT_FILE=\(env["SSL_CERT_FILE"] != nil ? "已就绪" : "未找到合并信任库")"
+        } catch {
+            throw LaunchError.appBundleLaunchFailed("启动失败: \(error.localizedDescription)")
+        }
+    }
+
+    /// 网关可达性检测：优先读 /__agl/health（能顺带确认网关是新版本），
+    /// 老网关没有该接口时退化为端口探测。
+    private func gatewayUnreachableReason() async -> String? {
+        let port = Self.gatewayPort
+        if let url = URL(string: "http://127.0.0.1:\(port)/__agl/health") {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 1.5
+            if let (_, response) = try? await URLSession.shared.data(for: request),
+               let http = response as? HTTPURLResponse, http.statusCode == 200 {
+                return nil
+            }
+        }
+        // nc -z 端口关闭时返回非零，CommandRunner 会抛错 —— 抛错即不可达。
+        if (try? CommandRunner.run("/usr/bin/nc", ["-z", "127.0.0.1", port])) == nil {
+            return "本地网关 127.0.0.1:\(port) 未运行，请先启动网关"
+        }
+        return nil
+    }
+
+    private func runningOriginalInstance(of bundleURL: URL) -> NSRunningApplication? {
+        guard let identifier = Bundle(url: bundleURL)?.bundleIdentifier else { return nil }
+        return NSRunningApplication.runningApplications(withBundleIdentifier: identifier).first
     }
 
     func launchOriginalApp() async throws {

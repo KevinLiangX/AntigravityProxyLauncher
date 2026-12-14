@@ -694,7 +694,9 @@ private struct OverviewView: View {
                     .dangerActionStyle()
                     .disabled(appState.isRunningWorkflow)
 
-                    patchedAppButton(label: "修复应用", disabled: appState.isRunningWorkflow || !proxyConnected)
+                    if needsPatch {
+                        patchedAppButton(label: "修复应用", disabled: appState.isRunningWorkflow || !proxyConnected)
+                    }
                     cleanEnvironmentButton
                 } else if appState.selectedApp.targetType == .cliBinary {
                     // CLI 仍依赖 wrapper 注入，保持「先修复再验证」的旧顺序。
@@ -723,7 +725,12 @@ private struct OverviewView: View {
                     .disabled(appState.isRunningWorkflow || !proxyConnected)
                     .help("启动时注入 HTTPS_PROXY 与 SSL_CERT_FILE，仅该进程走本地网关；不修改目标应用任何文件")
 
-                    patchedAppButton(label: "修复应用（可选）", disabled: appState.isRunningWorkflow || !proxyConnected)
+                    if needsPatch {
+                        patchedAppButton(label: "修复应用", disabled: appState.isRunningWorkflow || !proxyConnected)
+                    } else {
+                        // 目标自己会读环境变量：把「修复」藏起来，只解释为什么不显示。
+                        repairNotNeededHint
+                    }
 
                     if appState.status == .patchedReady {
                         Button {
@@ -1079,6 +1086,38 @@ private struct OverviewView: View {
                 Text("将删除当前 \(appState.selectedApp.displayName) 的解锁版应用及相关配置文件。")
             }
         }
+    }
+
+    /// 当前目标是否需要「修复」才能接上网关（判据见 ProxyDeliveryMode）。
+    private var needsPatch: Bool {
+        ProxyDeliveryMode.requiresDylibInjection(
+            app: appState.selectedApp,
+            version: appState.appInfo?.version
+        )
+    }
+
+    /// 不需要修复时替代按钮位置的说明：解释「为什么这里没有修复按钮」，
+    /// 而不是让用户以为功能丢了。
+    private var repairNotNeededHint: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label("此版本无需修复", systemImage: "checkmark.seal.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.green)
+            Text("当前版本 \(appState.appInfo?.version ?? "未知") 的模型请求直接读环境变量代理，点「启动应用」即可接入网关；dylib 注入只对 Gemini、CLI 工具和 2.39 以下的旧版本需要。")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.green.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.green.opacity(0.18), lineWidth: 1)
+        )
     }
 
     private func patchedAppButton(label: String, disabled: Bool) -> some View {

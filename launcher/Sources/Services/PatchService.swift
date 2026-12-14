@@ -375,14 +375,8 @@ final class PatchService {
     private var prefersEnvironmentOnlyRouting: Bool {
         guard FileSystemPaths.activeApp.targetType == .appBundle,
               FileSystemPaths.activeApp.injectsProxyEnvironment else { return false }
-
-        let infoURL = FileSystemPaths.targetApp.appendingPathComponent("Contents/Info.plist")
-        guard let dict = NSDictionary(contentsOf: infoURL) as? [String: Any],
-              let raw = dict["CFBundleShortVersionString"] as? String else { return false }
-
-        let numbers = raw.split(separator: ".").prefix(2).compactMap { Int($0) }
-        guard numbers.count == 2 else { return false }
-        return (numbers[0], numbers[1]) >= (2, 39)
+        // 判据集中在 ProxyDeliveryMode，UI 与修复流程共用一份，避免版本比较漂移。
+        return !ProxyDeliveryMode.requiresDylibInjection(app: FileSystemPaths.activeApp)
     }
 
     func embedRuntimeAssets() throws {

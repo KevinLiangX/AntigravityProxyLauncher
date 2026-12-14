@@ -51,7 +51,6 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           file build_output/x86_64/AntigravityProxyLauncher.app/Contents/MacOS/AntigravityProxyLauncher >> "$GITHUB_STEP_SUMMARY"
-          file build_output/x86_64/AntigravityProxyLauncher.app/Contents/Resources/libAntigravityTun.dylib >> "$GITHUB_STEP_SUMMARY"
           file build_output/x86_64/AntigravityProxyLauncher.app/Contents/Resources/mitm_proxy >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload x86_64 artifacts
@@ -95,7 +94,6 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           file build_output/arm64/AntigravityProxyLauncher.app/Contents/MacOS/AntigravityProxyLauncher >> "$GITHUB_STEP_SUMMARY"
-          file build_output/arm64/AntigravityProxyLauncher.app/Contents/Resources/libAntigravityTun.dylib >> "$GITHUB_STEP_SUMMARY"
           file build_output/arm64/AntigravityProxyLauncher.app/Contents/Resources/mitm_proxy >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload arm64 artifacts

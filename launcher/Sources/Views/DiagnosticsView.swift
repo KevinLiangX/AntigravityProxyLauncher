@@ -52,9 +52,9 @@ private func buildFileEntries() -> [FileReferenceEntry] {
     // ── 日志文件（全局） ──
     var entries: [FileReferenceEntry] = [
         FileReferenceEntry(
-            label: "Dylib 运行日志",
+            label: "运行时配置目录",
             path: home.appendingPathComponent(".config/antigravity").path,
-            iconName: "doc.text",
+            iconName: "folder",
             section: .logs,
             usesDirectoryForReveal: true
         ),
@@ -66,7 +66,7 @@ private func buildFileEntries() -> [FileReferenceEntry] {
             usesDirectoryForReveal: false
         ),
         FileReferenceEntry(
-            label: "修复流程日志",
+            label: "Wrapper 生成日志",
             path: FileSystemPaths.patchLogFile.path,
             iconName: "wrench.and.screwdriver",
             section: .logs,
@@ -99,6 +99,20 @@ private func buildFileEntries() -> [FileReferenceEntry] {
     ))
 
     // ── 配置文件（全局代理配置） ──
+    entries.append(FileReferenceEntry(
+        label: "合并信任库（系统根 + 网关 CA）",
+        path: FileSystemPaths.combinedCAFile.path,
+        iconName: "checkmark.shield",
+        section: .configs,
+        usesDirectoryForReveal: false
+    ))
+    entries.append(FileReferenceEntry(
+        label: "CLI wrapper",
+        path: FileSystemPaths.patchedCLIWrapper.path,
+        iconName: "terminal",
+        section: .configs,
+        usesDirectoryForReveal: false
+    ))
     entries.append(FileReferenceEntry(
         label: "代理配置",
         path: FileSystemPaths.userProxyConfigFile.path,

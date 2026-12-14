@@ -413,7 +413,7 @@ private struct OverviewView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text("运行状态")
                     .font(.system(size: 20, weight: .bold))
-                Text("管理底层代理注入状态与核心资源余量")
+                Text("管理代理交付状态与核心资源余量")
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
             }
@@ -774,7 +774,7 @@ private struct OverviewView: View {
                         .labelStyle(.titleAndIcon)
                 }
             } else {
-                Text("安装目标应用后，这里会出现一键修复与启动入口。")
+                Text("安装目标应用后，这里会出现启动入口。")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

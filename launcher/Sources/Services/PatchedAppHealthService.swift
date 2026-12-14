@@ -27,19 +27,29 @@ struct PatchedAppHealthService {
             return .outdated
         }
 
-        let dylib = FileSystemPaths.patchedApp
-            .appendingPathComponent("Contents/Resources/libAntigravityTun.dylib")
+        // 两种补丁形态要分开判定：
+        //   .environmentOnly —— ≥2.39 的最小注入，只写 LSEnvironment 环境变量，没有 dylib；
+        //   .dylibInjection  —— 老形态，dylib + DYLD_INSERT_LIBRARIES。
+        // 混用判据会让最小注入永远显示「缺少 dylib，请重新修复」。
+        if patchRoutingMode() == .environmentOnly {
+            if let issue = environmentInjectionIssue() {
+                return .repairRequired(issue)
+            }
+        } else {
+            let dylib = FileSystemPaths.patchedApp
+                .appendingPathComponent("Contents/Resources/libAntigravityTun.dylib")
 
-        guard fm.fileExists(atPath: dylib.path) else {
-            return .repairRequired("修复包缺少 dylib，请重新修复。")
-        }
+            guard fm.fileExists(atPath: dylib.path) else {
+                return .repairRequired("修复包缺少 dylib，请重新修复。")
+            }
 
-        if let drift = dylibDriftMessage(bundleDylib: dylib, expected: metadata.dylibChecksum) {
-            return .repairRequired(drift)
-        }
+            if let drift = dylibDriftMessage(bundleDylib: dylib, expected: metadata.dylibChecksum) {
+                return .repairRequired(drift)
+            }
 
-        if let injectionIssue = injectionPathIssue() {
-            return .repairRequired(injectionIssue)
+            if let injectionIssue = injectionPathIssue() {
+                return .repairRequired(injectionIssue)
+            }
         }
 
         // Gemini 走的不是 FakeIP + connect hook，而是「域名解析到 127.0.0.1 + 本地
@@ -64,6 +74,47 @@ struct PatchedAppHealthService {
         }
 
         return .ready
+    }
+
+    /// 补丁形态：只有环境变量（≥2.39 最小注入）还是 dylib 注入（老形态）。
+    private enum PatchRoutingMode {
+        case environmentOnly
+        case dylibInjection
+    }
+
+    private func patchedLaunchEnvironment() -> [String: String]? {
+        let infoPlist = FileSystemPaths.patchedApp.appendingPathComponent("Contents/Info.plist")
+        guard
+            let data = try? Data(contentsOf: infoPlist),
+            let plist = try? PropertyListSerialization.propertyList(from: data, format: nil),
+            let dict = plist as? [String: Any]
+        else { return nil }
+        return dict["LSEnvironment"] as? [String: String]
+    }
+
+    private func patchRoutingMode() -> PatchRoutingMode {
+        guard let env = patchedLaunchEnvironment() else { return .dylibInjection }
+        // 只有同时满足「没有 DYLD」且「有 HTTPS_PROXY」才算最小注入；
+        // 其余情况一律按老形态判定，避免把残缺补丁误判为健康。
+        if env["DYLD_INSERT_LIBRARIES"] == nil, env["HTTPS_PROXY"] != nil {
+            return .environmentOnly
+        }
+        return .dylibInjection
+    }
+
+    /// 最小注入只依赖两个变量：代理指向网关、信任库包含网关 CA。
+    private func environmentInjectionIssue() -> String? {
+        guard let env = patchedLaunchEnvironment() else {
+            return "修复包缺少 LSEnvironment，请重新修复。"
+        }
+        guard let proxy = env["HTTPS_PROXY"], proxy.contains("127.0.0.1") else {
+            return "环境变量模式缺少指向本地网关的 HTTPS_PROXY，模型请求不会进网关，请重新修复。"
+        }
+        guard let certFile = env["SSL_CERT_FILE"],
+              FileManager.default.fileExists(atPath: certFile) else {
+            return "环境变量模式的 SSL_CERT_FILE 缺失或文件不存在，被网关 MITM 的 AI 域名会握手失败，请重新修复。"
+        }
+        return nil
     }
 
     /// LSEnvironment 里记录的是 dylib 绝对路径。老版本写的是

@@ -106,8 +106,11 @@ final class PatchService {
                 } catch {
                     report("⚠️ SNI 分流器未就绪：\(error.localizedDescription)", onProgress: onProgress)
                 }
+            } else if prefersEnvironmentOnlyRouting {
+                // ≥2.39 目标：Go 组件读环境变量即可进网关，FakeIP 与 SNI 分流器都不再需要。
+                // 保留这套能力但默认不启用，避免 198.18.0.0/15 与 mihomo fake-ip 段冲突。
+                report("环境变量模式：跳过 FakeIP 隧道与 SNI 分流器", onProgress: onProgress)
             } else {
-                // 其它 App（Antigravity 系列）依赖 FakeIP 做域名级隧道。
                 // 注意：这里只确保 FakeIP 开启，绝不清理排除名单 —— 否则会顺手
                 // 删掉 Gemini 的排除项，让 Gemini 重新掉回 code=14。
                 report("确认 FakeIP 隧道配置", onProgress: onProgress)
@@ -360,7 +363,34 @@ final class PatchService {
         }
     }
 
+    /// 是否走「只写环境变量」的最小注入（不拷 dylib、不开 FakeIP、不装 SNI 分流器）。
+    ///
+    /// 判据：目标 ≥ 2.39 的 Antigravity / Antigravity IDE。
+    /// 这些版本的 Go `language_server` 用 `sysproxy.FromEnvironmentOrOS` 解代理，
+    /// 顺序是 **环境变量 → scutil 系统代理 → 直连**，因此把 `HTTPS_PROXY` 写进
+    /// `LSEnvironment` 就已经把模型调用送进网关，不需要 FakeIP + connect 改写；
+    /// 而 FakeIP（198.18.0.0/15）还会和 mihomo 的 fake-ip 段打架。
+    ///
+    /// 背景与实测见 docs/design/2026-12-no-injection-model-routing.md。
+    private var prefersEnvironmentOnlyRouting: Bool {
+        guard FileSystemPaths.activeApp.targetType == .appBundle,
+              FileSystemPaths.activeApp.injectsProxyEnvironment else { return false }
+
+        let infoURL = FileSystemPaths.targetApp.appendingPathComponent("Contents/Info.plist")
+        guard let dict = NSDictionary(contentsOf: infoURL) as? [String: Any],
+              let raw = dict["CFBundleShortVersionString"] as? String else { return false }
+
+        let numbers = raw.split(separator: ".").prefix(2).compactMap { Int($0) }
+        guard numbers.count == 2 else { return false }
+        return (numbers[0], numbers[1]) >= (2, 39)
+    }
+
     func embedRuntimeAssets() throws {
+        if prefersEnvironmentOnlyRouting {
+            report("环境变量模式：跳过 dylib 拷贝（目标 ≥ 2.39，Go 组件直接读环境变量）", onProgress: nil)
+            return
+        }
+
         let fm = FileManager.default
         let resources = FileSystemPaths.patchedApp.appendingPathComponent("Contents/Resources", isDirectory: true)
         try fm.createDirectory(at: resources, withIntermediateDirectories: true)
@@ -396,9 +426,11 @@ final class PatchService {
             .appendingPathComponent("Contents/Resources/libAntigravityTun.dylib")
             .path
         var launchEnvironment: [String: String] = [
-            "DYLD_INSERT_LIBRARIES": dylibPath,
             "ANTIGRAVITY_CONFIG": FileSystemPaths.userProxyConfigFile.path
         ]
+        if !prefersEnvironmentOnlyRouting {
+            launchEnvironment["DYLD_INSERT_LIBRARIES"] = dylibPath
+        }
 
         // Electron 目标会拉起 Go 写的组件（language_server、内置 agy），这些程序
         // 是 hardened runtime 的 Google 签名二进制，DYLD 注入不进去，只认环境变量。

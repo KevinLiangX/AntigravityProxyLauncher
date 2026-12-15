@@ -91,10 +91,16 @@ func (h *GeminiHandler) Handle(r *http.Request, ctx *goproxy.ProxyCtx) (*http.Re
 	if len(bodyBytes) > 256<<10 {
 		log.Printf("[Gemini] timing: body %d bytes read in %v", len(bodyBytes), time.Since(handleStart))
 	}
+	// 大请求会被客户端 gzip 压缩，不先解开就认不出模型 → 整条映射链静默失效。
+	bodyBytes = decodeRequestBody(r, bodyBytes, "Gemini")
 
 	modelName := h.extractModelFromBody(bodyBytes)
 	if modelName == "" {
-		// Unknown/auxiliary POST: passthrough with transient-failure retry.
+		// 这条分支以前是静默透传：请求照旧发往 Google，模型映射完全没参与，
+		// 而日志里除了 Intercepted 什么都看不到——用户只会觉得"映射没生效"。
+		// 打一份指纹，让"认不出模型"这件事在日志里显形。
+		log.Printf("[Gemini] No model field in body — passthrough without routing (size=%d, path=%s, content-type=%q, encoding=%q, top-keys=%v)",
+			len(bodyBytes), r.URL.Path, r.Header.Get("Content-Type"), r.Header.Get("Content-Encoding"), jsonTopKeys(bodyBytes, 10))
 		r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
 		return h.geminiPassthrough(r, ctx, "")
 	}

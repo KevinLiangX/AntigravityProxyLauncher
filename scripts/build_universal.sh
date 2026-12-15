@@ -84,6 +84,19 @@ done
 cp "$PROXY_DIR/mitm_proxy" "$UNIVERSAL_APP/Contents/Resources/mitm_proxy"
 cp "$PROXY_DIR/.env" "$UNIVERSAL_APP/Contents/Resources/.env"
 
+# 上面这两行发生在 xcodebuild 签名**之后**，会直接破坏密封资源列表：
+# 结果就是 codesign -v 报 "a sealed resource is missing or invalid"，
+# 部分 macOS 上双击会变成"应用已损坏"。所以拷完必须重签。
+echo "  re-signing bundle (resources changed after xcodebuild)"
+codesign --force --deep --sign - "$UNIVERSAL_APP" >/dev/null 2>&1 || {
+    echo "error: ad-hoc 重签名失败" >&2
+    exit 1
+}
+codesign --verify --deep --strict "$UNIVERSAL_APP" || {
+    echo "error: 重签名后密封校验仍失败" >&2
+    exit 1
+}
+
 # --- Step 5: Package ---
 echo "[4/4] Creating drag-to-install DMG and ZIP..."
 DMG_NAME="${APP_NAME}_${VERSION}-macos_x86_64_arm64.dmg"

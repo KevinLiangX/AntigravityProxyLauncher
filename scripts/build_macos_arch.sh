@@ -83,6 +83,16 @@ if [ -f "$PROXY_DIR/.env" ]; then
   cp "$PROXY_DIR/.env" "$APP_BUNDLE/Contents/Resources/.env"
 fi
 
+# 资源在 xcodebuild 签名之后才拷进来，会让密封列表失效（codesign -v 报
+# "a sealed resource is missing or invalid"）。拷完重签，否则这个 App 在
+# 部分机器上会被判定为"已损坏"。CI 发布链路（sign_and_notarize.sh）会再签一次，
+# 但本地/免公证产物必须在这里自洽。
+echo "  re-signing bundle (resources changed after xcodebuild)"
+codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || {
+  echo "error: ad-hoc 重签名失败" >&2
+  exit 1
+}
+
 verify_arch() {
   local file="$1"
   local arches

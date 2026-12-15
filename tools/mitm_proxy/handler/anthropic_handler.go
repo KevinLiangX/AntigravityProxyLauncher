@@ -61,6 +61,9 @@ func (h *AnthropicHandler) Handle(r *http.Request, ctx *goproxy.ProxyCtx) (*http
 		return r, goproxy.NewResponse(r, "text/plain", http.StatusRequestEntityTooLarge, "Request body too large")
 	}
 
+	// 同一处缺口：压缩体的 json.Unmarshal 必然失败，会静默透传。
+	bodyBytes = decodeRequestBody(r, bodyBytes, "Anthropic")
+
 	var modelDetect struct {
 		Model string `json:"model"`
 	}

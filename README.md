@@ -1,17 +1,41 @@
 # Antigravity Proxy Launcher
 
-让 Antigravity 桌面应用、Antigravity IDE 与 `agy` CLI 走你自己的代理，并在中间做 AI 模型 API 跨厂商转译（Claude → DeepSeek 等）。
+**把 Antigravity / Claude Code 里的 Claude 调用，按规则转译到你自选的模型厂商**（DeepSeek、OfoxAI、CodeBuddy、TokenRouter、本地 Ollama/vLLM/LM Studio）——同一套对话、同一个客户端，账单换成另一家的。
 
 当前版本：**3.0.0**（[发布说明](release-notes/v3.0.0-macos.md) · [设计文档](docs/design/2026-12-no-injection-model-routing.md)）
 
-> **3.0.0 起不再修改目标应用的任何文件。** 代理配置在启动瞬间交给进程，进程退出即失效；
-> 打开「关于」看到的仍是官方原版的签名与版本号。
+代理是手段，不是目的：Launcher 起一个本地 MITM 网关（`127.0.0.1:18081`），把目标应用发出的 AI 请求接住、识别模型、按你的规则转译成目标厂商的格式，再转发出去。至于「怎么让应用的请求走到这个网关」——3.0.0 只做启动时注入，不改文件、不重签名，这一节已经退化成一行环境变量。
 
 ---
 
-## 它不动你什么
+## 模型映射能做什么
 
-2.x 那套「复制一份 App → 注入 dylib → 改 `Info.plist` → 重新签名」的链路已整体删除。现在：
+| 能力 | 说明 |
+|---|---|
+| 三种源格式 → 任意 OpenAI 兼容厂商 | `anthropic → openai`、`gemini → openai`、`openai → openai`，含流式与工具调用 |
+| **五档自动分流** | `cheap` / `mid` / `strong` / `long` / `vision`，按请求的**结构事实**判定：带图必 `vision`、输入超 60k 必 `long`、客户端显式指定优先 |
+| 关键词分流（LLM Router） | 规则命中则路由，未命中走默认模型；档位规则优先于关键词 |
+| 规则字段 | 源模型匹配名、目标厂商与模型、上下文窗口、最大输出 |
+| 热重载 | 「保存并应用」走 `SIGHUP`，配置立即生效，**网关不重启、对话不中断** |
+| 目录缓存 | 拉取厂商模型清单并缓存，界面里的模型下拉不用每次等网络 |
+| 每一次路由都可解释 | 判定结果带 `Reason` 写进日志，出问题能追到是哪条信号命中的 |
+
+为什么"结构事实"而不是让模型猜任务难度：图片、token 数、客户端声明是请求里**可以直接读到**的，判错率为零；而用 embedding 或小模型做语义分档，实测准确率只有 33% / 42%，低于这套规则层。路由档位刻意按**能力与成本**划分，不按任务主题。
+
+拦截域名（默认，可在 `proxy_config.json` 的 `mitm.hosts` 增补）：
+
+```
+api.anthropic.com        api.openai.com        generativelanguage.googleapis.com
+cloudcode-pa.googleapis.com                    daily-cloudcode-pa.googleapis.com
+```
+
+只有命中白名单才 MITM 解密，其余流量原样隧道透传——日志里能直接看到 `MITM intercept` 与 `Tunnel passthrough` 两条不同的行。
+
+---
+
+## 代理交付：怎么把请求导进来
+
+早期版本为了这一步做过一整套注入（复制 App、注入 dylib、改 `Info.plist`、重签名、FakeIP 改写）。3.0.0 把它全删了，因为目标应用自己开始认配置了。现在只剩一行环境变量的量级：
 
 | 曾经做过 | 现在 |
 |---|---|
@@ -22,7 +46,7 @@
 | 监听 443 做 SNI 分流 | 不监听任何特权端口 |
 | FakeIP 网段改写 + `connect()` 拦截 | 不需要 |
 
-原因很简单：Antigravity 2.39 起，Go 写的 `language_server` 自己会解代理（环境变量 → `scutil` → 直连）；IDE 是 VS Code 分支，读它自己的 `http.proxy`。既然目标已经认配置，注入层就没有意义了。
+原因很简单：Antigravity 2.39 起，Go 写的 `language_server` 自己会解代理（环境变量 → `scutil` → 直连）；IDE 是 VS Code 分支，读它自己的 `http.proxy`。既然目标已经认配置，注入层就没有意义了——**这一节的复杂度归零，项目的重点才完整地落到模型映射上**。
 
 **作用域只有那一个进程**，所以不会和 aTrust / Tailscale / Clash 的系统级代理打架——这也是本项目一开始就不做全局代理的原因。
 
@@ -46,7 +70,8 @@
 1. **下载**：到 [Releases](https://github.com/OpsinTech/AntigravityProxyLauncher/releases/latest) 取对应架构的 `.dmg`，拖入 `/Applications/`
 2. **激活**：首次打开会要求输入激活码（关注公众号，发送关键词「激活码」）。激活状态记在本机，之后不再询问
 3. **起网关**：先确保代理客户端（Clash / Mihomo 等）在跑，默认上游为 `socks5://127.0.0.1:7897`；到「代理设置」改节点、点**检测**确认连通
-4. **启动**：回到「运行状态」，App 目标直接点**启动**；`agy` 这类 CLI 先点一次**生成 wrapper**
+4. **配模型映射**：**代理设置**里打开「模型映射」→ 到**模型映射**页填厂商 API Key、测试连接、加规则 → **保存并应用**
+5. **启动**：回到「运行状态」，App 目标直接点**启动**；`agy` 这类 CLI 先点一次**生成 wrapper**
 
 > 首次打开若提示「无法验证开发者」：
 > ```bash
@@ -59,9 +84,9 @@
 
 | 标签页 | 说明 |
 |---|---|
+| 模型映射 | **核心页**：厂商与 API Key、源模型 → 目标模型规则、五档分流、关键词路由，内置 DeepSeek / OfoxAI / CodeBuddy / TokenRouter 与本地 Ollama / vLLM / LM Studio |
 | 运行状态 | 四个目标的状态总览与启停：Antigravity / IDE 直接启停，CLI 生成 wrapper 并验证 |
-| 代理设置 | 上游节点（socks5 / http）、连通性检测、日志级别、模型映射开关 |
-| 模型映射 | API 跨厂商转译规则，内置 DeepSeek / OfoxAI / CodeBuddy / TokenRouter 与本地 Ollama / vLLM / LM Studio |
+| 代理设置 | 上游节点（socks5 / http）、连通性检测、日志级别、模型映射总开关 |
 | 系统诊断 | 网关状态、CA 信任库、所有日志与配置路径（可复制 / Finder 定位） |
 | 偏好设置 | 外观、网关行为、更新检测 |
 

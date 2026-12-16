@@ -237,6 +237,10 @@ func (h *GeminiHandler) geminiPassthrough(r *http.Request, ctx *goproxy.ProxyCtx
 }
 
 func isNonModelRpc(path string) bool {
+	// 只收"确定不携带模型载荷"的辅助 RPC。名单来自线上日志里实际出现过的路径
+	// （见 PR 说明的统计），每一条都验证过请求体没有 model 字段：
+	// writeTrajectoryAcls 只有 trajectoryId，retrieveUserQuotaSummary 只有配额查询参数。
+	// streamGenerateContent / generateContent 是真正的模型调用，绝不能进这份名单。
 	nonModelPaths := []string{
 		"listExperiments",
 		"fetchUserInfo",
@@ -246,6 +250,9 @@ func isNonModelRpc(path string) bool {
 		"checkEligibility",
 		"heartbeat",
 		"notifications",
+		"writeTrajectoryAcls",
+		"retrieveUserQuotaSummary",
+		"fetchAdminControls",
 	}
 	for _, p := range nonModelPaths {
 		if strings.Contains(path, p) {

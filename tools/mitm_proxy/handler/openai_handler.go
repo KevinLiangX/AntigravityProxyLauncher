@@ -3,7 +3,6 @@ package handler
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"io"
 	"log"
 	"net/http"
@@ -82,26 +81,25 @@ func (h *OpenAIHandler) Handle(r *http.Request, ctx *goproxy.ProxyCtx) (*http.Re
 	if len(bodyBytes) > 256<<10 {
 		log.Printf("[OpenAI] timing: body %d bytes read in %v", len(bodyBytes), time.Since(start))
 	}
-
-	// Extract model from OpenAI-format body
-	var modelDetect struct {
-		Model string `json:"model"`
-	}
-	if err := json.Unmarshal(bodyBytes, &modelDetect); err != nil || modelDetect.Model == "" {
+	// 解压 + 取模型名统一走一处：大请求可能带 Content-Encoding: gzip，
+	// 不解开就认不出模型（静默绕过映射，上一次事故就是这么来的）。
+	bodyBytes, modelName := decodeAndDetectFlatModel(r, bodyBytes, "OpenAI")
+	if modelName == "" {
+		logUnrecognizedBody("OpenAI", r, bodyBytes)
 		r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
 		return r, nil
 	}
 
-	log.Printf("[OpenAI] Detected model: %s", modelDetect.Model)
+	log.Printf("[OpenAI] Detected model: %s", modelName)
 
 	// Find matching routing rule
 	// 请求内只取一次快照：若中途发生 SIGHUP，避免同一个请求混用新旧两份配置。
 	rc := h.rc()
 
-	rule := rc.FindMatchingRule(modelDetect.Model, "openai")
+	rule := rc.FindMatchingRule(modelName, "openai")
 	if rule == nil {
 		// Fallback: match rules without source_type restriction (wildcard)
-		rule = rc.FindMatchingRule(modelDetect.Model, "")
+		rule = rc.FindMatchingRule(modelName, "")
 	}
 
 	var targetProviderID, targetModel string
@@ -114,7 +112,7 @@ func (h *OpenAIHandler) Handle(r *http.Request, ctx *goproxy.ProxyCtx) (*http.Re
 				continue
 			}
 			for _, m := range p.Models {
-				if strings.EqualFold(m, modelDetect.Model) {
+				if strings.EqualFold(m, modelName) {
 					targetProviderID = p.ID
 					targetModel = m
 					break
@@ -127,12 +125,12 @@ func (h *OpenAIHandler) Handle(r *http.Request, ctx *goproxy.ProxyCtx) (*http.Re
 	}
 
 	if targetProviderID == "" || targetModel == "" {
-		log.Printf("[OpenAI] No route or enabled provider found for model: %s", modelDetect.Model)
+		log.Printf("[OpenAI] No route or enabled provider found for model: %s", modelName)
 		r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
 		return r, nil
 	}
 
-	log.Printf("[OpenAI] Route matched: %s -> %s @ %s", modelDetect.Model, targetModel, targetProviderID)
+	log.Printf("[OpenAI] Route matched: %s -> %s @ %s", modelName, targetModel, targetProviderID)
 
 	// Look up provider. Local model servers (ollama / vllm / llama.cpp) often
 	// need no API key, so only a missing provider entry blocks routing here.
@@ -167,15 +165,15 @@ func (h *OpenAIHandler) Handle(r *http.Request, ctx *goproxy.ProxyCtx) (*http.Re
 	}
 	MarkExternalAPI(providerReq, r)
 
-	log.Printf("[OpenAI] Translating %s -> %s (provider: %s)", modelDetect.Model, targetModel, targetProviderID)
+	log.Printf("[OpenAI] Translating %s -> %s (provider: %s)", modelName, targetModel, targetProviderID)
 
 	if providerReq.Stream {
 		streamCtx, streamCancel := context.WithTimeout(context.Background(), 30*time.Minute)
-		return h.handleStreamRequest(r, streamCtx, streamCancel, p, providerReq, trans, modelDetect.Model)
+		return h.handleStreamRequest(r, streamCtx, streamCancel, p, providerReq, trans, modelName)
 	}
 	reqCtx, reqCancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer reqCancel()
-	return h.handleNonStreamRequest(r, reqCtx, p, providerReq, trans, modelDetect.Model)
+	return h.handleNonStreamRequest(r, reqCtx, p, providerReq, trans, modelName)
 }
 
 func (h *OpenAIHandler) handleNonStreamRequest(
@@ -294,7 +292,6 @@ func (h *OpenAIHandler) handleStreamRequest(
 		ContentLength: -1,
 	}
 }
-
 
 // rc 返回当前路由配置快照。SIGHUP 热重载会原子替换指针，
 // 因此每次请求都重新 Load，避免一直持着旧配置。

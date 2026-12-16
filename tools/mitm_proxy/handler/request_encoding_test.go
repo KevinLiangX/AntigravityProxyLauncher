@@ -94,3 +94,25 @@ func TestDecodeRequestBody_CorruptGzipPassesThrough(t *testing.T) {
 		t.Fatalf("Content-Encoding must be preserved when decoding failed")
 	}
 }
+
+// OpenAI / Anthropic 走同一个"顶层 model"识别入口：gzip 体也必须认出模型。
+func TestDecodeAndDetectFlatModel_Gzip(t *testing.T) {
+	plain := []byte(`{"model":"claude-opus-5-5-thinking","messages":[]}`)
+	req, _ := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", nil)
+	req.Header.Set("Content-Encoding", "gzip")
+
+	body, model := decodeAndDetectFlatModel(req, gzipped(t, plain), "Anthropic")
+	if model != "claude-opus-5-5-thinking" {
+		t.Fatalf("model = %q, want claude-opus-5-5-thinking", model)
+	}
+	if !bytes.Contains(body, []byte("claude-opus-5-5-thinking")) {
+		t.Fatalf("returned body must carry the decoded content, got %q", body)
+	}
+}
+
+func TestDecodeAndDetectFlatModel_NoModelField(t *testing.T) {
+	req, _ := http.NewRequest(http.MethodPost, "https://api.openai.com/v1/chat/completions", nil)
+	if _, model := decodeAndDetectFlatModel(req, []byte(`{"messages":[]}`), "OpenAI"); model != "" {
+		t.Fatalf("model should be empty when body has no model field, got %q", model)
+	}
+}

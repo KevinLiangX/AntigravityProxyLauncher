@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"compress/gzip"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -141,6 +142,52 @@ func TestGeminiHandler_GeminiBuiltinModelSubstitution(t *testing.T) {
 	// Verify the request body was modified to the new model
 	if !bytes.Contains(upstreamBody, []byte("gemini-2.5-flash-preview")) {
 		t.Errorf("Modified body did not contain target model: %s", string(upstreamBody))
+	}
+}
+
+// 回归：gzip 压缩的请求体曾经让模型识别失败，整条映射被静默绕过。
+// 这里验证压缩体也能命中规则并把目标模型送到上游。
+func TestGeminiHandler_GzipBodyIsRouted(t *testing.T) {
+	routingCfg := &config.RoutingConfig{
+		Rules: []config.RoutingRule{{
+			SourceModelPattern: "claude-opus",
+			TargetProviderID:   config.GeminiBuiltinProviderID,
+			TargetModel:        "gemini-2.5-flash-preview",
+			Enabled:            true,
+		}},
+	}
+	h := NewGeminiHandler(provider.NewRegistry(), translator.NewRegistry(), routingPtr(routingCfg))
+
+	rawBody := []byte(`{"model":"claude-opus-5-5-medium","request":{"contents":[{"parts":[{"text":"hello"}]}]}}`)
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	if _, err := zw.Write(rawBody); err != nil {
+		t.Fatalf("gzip: %v", err)
+	}
+	_ = zw.Close()
+
+	req := httptest.NewRequest("POST", "https://cloudcode-pa.googleapis.com/v1/streamGenerateContent", bytes.NewReader(gz.Bytes()))
+	req.Header.Set("Content-Encoding", "gzip")
+
+	var upstreamBody []byte
+	ctx := &goproxy.ProxyCtx{RoundTripper: goproxy.RoundTripperFunc(func(r *http.Request, c *goproxy.ProxyCtx) (*http.Response, error) {
+		upstreamBody, _ = io.ReadAll(r.Body)
+		return &http.Response{
+			StatusCode: 200,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader("data: {}\n\n")),
+			Request:    r,
+		}, nil
+	})}
+
+	if _, outResp := h.Handle(req, ctx); outResp == nil {
+		t.Fatal("gzip 请求应走路由链路，实际被判成未知请求透传")
+	}
+	if !bytes.Contains(upstreamBody, []byte("gemini-2.5-flash-preview")) {
+		t.Fatalf("上游收到的请求没有换成目标模型: %s", string(upstreamBody))
+	}
+	if bytes.Contains(upstreamBody, []byte("claude-opus-5-5-medium")) {
+		t.Fatalf("上游仍收到原始模型名，映射未生效: %s", string(upstreamBody))
 	}
 }
 

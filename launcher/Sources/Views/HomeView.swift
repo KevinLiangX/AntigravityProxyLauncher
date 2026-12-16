@@ -314,7 +314,7 @@ private struct OverviewView: View {
             return .green
         case .generating, .launching, .cleaning:
             return .blue
-        case .needsWrapper, .wrapperOutdated, .unsupportedVersion:
+        case .needsWrapper, .unsupportedVersion:
             return .orange
         case .targetAppMissing, .error, .repairRequired:
             return .red

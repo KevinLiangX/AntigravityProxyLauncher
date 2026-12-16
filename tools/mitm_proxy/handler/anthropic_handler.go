@@ -62,25 +62,22 @@ func (h *AnthropicHandler) Handle(r *http.Request, ctx *goproxy.ProxyCtx) (*http
 	}
 
 	// 同一处缺口：压缩体的 json.Unmarshal 必然失败，会静默透传。
-	bodyBytes = decodeRequestBody(r, bodyBytes, "Anthropic")
-
-	var modelDetect struct {
-		Model string `json:"model"`
-	}
-	if err := json.Unmarshal(bodyBytes, &modelDetect); err != nil || modelDetect.Model == "" {
+	bodyBytes, modelName := decodeAndDetectFlatModel(r, bodyBytes, "Anthropic")
+	if modelName == "" {
+		logUnrecognizedBody("Anthropic", r, bodyBytes)
 		r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
 		return r, nil
 	}
 
-	log.Printf("[Anthropic] Detected model: %s", modelDetect.Model)
+	log.Printf("[Anthropic] Detected model: %s", modelName)
 
 	// 请求内只取一次快照：若中途发生 SIGHUP，避免同一个请求混用新旧两份配置。
 	rc := h.rc()
 
-	rule := rc.FindMatchingRule(modelDetect.Model, "anthropic")
+	rule := rc.FindMatchingRule(modelName, "anthropic")
 	if rule == nil {
 		// Fallback: match rules without source_type restriction (wildcard)
-		rule = rc.FindMatchingRule(modelDetect.Model, "")
+		rule = rc.FindMatchingRule(modelName, "")
 	}
 
 	var targetProviderID, targetModel string
@@ -93,7 +90,7 @@ func (h *AnthropicHandler) Handle(r *http.Request, ctx *goproxy.ProxyCtx) (*http
 				continue
 			}
 			for _, m := range p.Models {
-				if strings.EqualFold(m, modelDetect.Model) {
+				if strings.EqualFold(m, modelName) {
 					targetProviderID = p.ID
 					targetModel = m
 					break
@@ -106,7 +103,7 @@ func (h *AnthropicHandler) Handle(r *http.Request, ctx *goproxy.ProxyCtx) (*http
 	}
 
 	if targetProviderID == "" || targetModel == "" {
-		log.Printf("[Anthropic] No route or enabled provider found for model: %s", modelDetect.Model)
+		log.Printf("[Anthropic] No route or enabled provider found for model: %s", modelName)
 		r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
 		return r, nil
 	}
@@ -141,15 +138,15 @@ func (h *AnthropicHandler) Handle(r *http.Request, ctx *goproxy.ProxyCtx) (*http
 	}
 	MarkExternalAPI(providerReq, r)
 
-	log.Printf("[Anthropic] Translating %s -> %s (provider: %s)", modelDetect.Model, targetModel, targetProviderID)
+	log.Printf("[Anthropic] Translating %s -> %s (provider: %s)", modelName, targetModel, targetProviderID)
 
 	if providerReq.Stream {
 		streamCtx, streamCancel := context.WithTimeout(context.Background(), 30*time.Minute)
-		return h.handleStreamRequest(r, streamCtx, streamCancel, p, providerReq, trans, modelDetect.Model)
+		return h.handleStreamRequest(r, streamCtx, streamCancel, p, providerReq, trans, modelName)
 	}
 	reqCtx, reqCancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer reqCancel()
-	return h.handleNonStreamRequest(r, reqCtx, p, providerReq, trans, modelDetect.Model)
+	return h.handleNonStreamRequest(r, reqCtx, p, providerReq, trans, modelName)
 }
 
 func (h *AnthropicHandler) handleNonStreamRequest(
@@ -278,7 +275,6 @@ func newMsgID() string {
 	rand.Read(b)
 	return "msg_" + hex.EncodeToString(b)
 }
-
 
 // rc 返回当前路由配置快照。SIGHUP 热重载会原子替换指针，
 // 因此每次请求都重新 Load，避免一直持着旧配置。

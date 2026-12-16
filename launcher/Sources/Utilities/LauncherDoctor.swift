@@ -44,15 +44,12 @@ struct LauncherDoctor {
     /// 注意别再写成无条件 `return success`：`--verify` 是 CI 与发布检查用的唯一门闩，
     /// 一个永远返回成功的实现比没有这个命令更糟。
     func verifyPatchedAppFromCLI() -> Int32 {
-        let version = AppDetectionService().detectInstalledTargetApp()?.version ?? "unknown"
-        switch health.evaluate(targetVersion: version) {
+        switch health.evaluate() {
         case .ready:
             print("wrapper 验证通过")
             return LauncherErrorCode.success.rawValue
         case .missing:
             print("wrapper 验证失败: 尚未生成（点「生成 wrapper」）")
-        case .outdated:
-            print("wrapper 验证失败: 记录版本与当前 CLI 不一致，请重新生成")
         case .repairRequired(let message):
             print("wrapper 验证失败: \(message)")
         }
@@ -86,15 +83,12 @@ struct LauncherDoctor {
                 print("\(name) v\(version.padding(toLength: 18, withPad: " ", startingAt: 0)) 免修复直启 (ready, no patch needed)")
                 continue
             }
-            switch health.evaluate(targetVersion: version) {
+            switch health.evaluate() {
             case .missing:
                 verdict = "已安装但未修复 (missing)"
                 failed.append(app.rawValue)
             case .ready:
                 verdict = "就绪 (ready)"
-            case .outdated:
-                verdict = "版本过期 (outdated)"
-                failed.append(app.rawValue)
             case .repairRequired(let message):
                 verdict = "需要修复: \(message)"
                 failed.append(app.rawValue)
@@ -161,14 +155,11 @@ struct LauncherDoctor {
             })
 
             print("[2/2] 验证 wrapper")
-            let version = AppDetectionService().detectInstalledTargetApp()?.version ?? "unknown"
-            switch health.evaluate(targetVersion: version) {
+            switch health.evaluate() {
             case .ready:
                 print("CLI wrapper 就绪")
             case .missing:
                 throw PatchServiceError.runtimeAssetMissing("wrapper 未生成")
-            case .outdated:
-                throw PatchServiceError.runtimeAssetMissing("wrapper 记录的版本与当前 CLI 不一致")
             case .repairRequired(let message):
                 throw PatchServiceError.rollbackFailed(message)
             }

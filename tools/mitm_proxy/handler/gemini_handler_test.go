@@ -26,6 +26,13 @@ func TestIsNonModelRpc(t *testing.T) {
 		{"/recordTelemetry", true},
 		{"/recordEvent", true},
 		{"/checkEligibility", true},
+		// 线上日志里确认过不带 model 字段的辅助 RPC（writeTrajectoryAcls 只有
+		// trajectoryId，retrieveUserQuotaSummary 只有配额查询参数）。
+		{"/v1internal:writeTrajectoryAcls", true},
+		{"/v1internal:retrieveUserQuotaSummary", true},
+		{"/v1internal:fetchAdminControls", true},
+		{"/v1internal:generateContent", false},
+		{"/v1internal:streamGenerateContent", false},
 		{"/v1beta/models/gemini-pro:generateContent", false},
 		{"/v1beta/models/gemini-pro:streamGenerateContent", false},
 		{"/v1/projects/test/locations/global/publishers/google/models/gemini-1.5-pro:streamGenerateContent", false},

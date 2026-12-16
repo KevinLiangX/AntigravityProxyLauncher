@@ -3,7 +3,6 @@ import Foundation
 enum CLIPatchHealth {
     case missing
     case ready
-    case outdated
     case repairRequired(String)
 }
 
@@ -13,19 +12,21 @@ enum CLIPatchHealth {
 /// 所以「修复包是否存在、dylib 是否漂移、LSEnvironment 是否正确」这些判据整体退场：
 /// 它们描述的那个东西已经不存在了。剩下的唯一可坏之处是 CLI 的 wrapper。
 struct CLIPatchHealthService {
-    func evaluate(targetVersion: String) -> CLIPatchHealth {
+    /// 只判「结构上还能不能用」，不再比对元数据里的版本号。
+    ///
+    /// 3.0.0 的 wrapper 在 exec 前会自己比对真二进制的 mtime，源码比副本新就刷新
+    /// （见 PatchService 的 agy-real 复用逻辑）。官方自动更新后，用户**什么都不用做**，
+    /// 下次执行 `agy` 就已经是新版本——拿元数据里的旧版本号报「已过期」是假警报，
+    /// 还会让 `--verify-all` 返回失败，把真的问题淹掉。
+    func evaluate() -> CLIPatchHealth {
         let fm = FileManager.default
         let wrapper = FileSystemPaths.patchedCLIWrapper
         let realBinary = FileSystemPaths.patchedCLIRealBinary
 
         guard fm.fileExists(atPath: wrapper.path) else { return .missing }
 
-        guard let metadata = latestMetadata() else {
+        guard latestMetadata() != nil else {
             return .repairRequired("未找到 wrapper 元数据，请重新生成。")
-        }
-
-        if metadata.targetVersion != targetVersion {
-            return .outdated
         }
 
         guard fm.fileExists(atPath: realBinary.path) else {

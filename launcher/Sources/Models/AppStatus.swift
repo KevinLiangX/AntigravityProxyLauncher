@@ -15,8 +15,6 @@ enum AppStatus: Equatable {
     case readyToLaunch
     /// CLI：还没生成 wrapper。
     case needsWrapper
-    /// CLI：wrapper 记录的版本与当前二进制不一致，需要重新生成。
-    case wrapperOutdated
     /// CLI：wrapper 就绪，可验证。
     case wrapperReady
     case generating
@@ -38,8 +36,6 @@ enum AppStatus: Equatable {
             return "可以启动"
         case .needsWrapper:
             return "需要生成 wrapper"
-        case .wrapperOutdated:
-            return "wrapper 已过期"
         case .wrapperReady:
             return "wrapper 就绪"
         case .generating:
@@ -69,8 +65,6 @@ enum AppStatus: Equatable {
             return "已安装，直接点「启动应用」即可接入网关，不修改任何文件。"
         case .needsWrapper:
             return "尚未生成代理包装（wrapper），点「生成 wrapper」后终端里的 \(exeName) 会自动走网关。"
-        case .wrapperOutdated:
-            return "检测到 CLI 已更新，wrapper 需要重新生成。"
         case .wrapperReady:
             return "wrapper 就绪，可在终端使用 \(exeName) 命令。"
         case .generating:

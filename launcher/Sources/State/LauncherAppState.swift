@@ -171,13 +171,11 @@ final class LauncherAppState: ObservableObject {
         } else if !ProxyDeliveryMode.requiresProxyWrapper(app: selectedApp) {
             newStatus = launchService.isOriginalAppRunning() ? .running : .readyToLaunch
         } else {
-            switch clipPatchHealthService.evaluate(targetVersion: app.version) {
+            switch clipPatchHealthService.evaluate() {
             case .missing:
                 newStatus = .needsWrapper
             case .ready:
                 newStatus = launchService.isTargetRunning() ? .running : .wrapperReady
-            case .outdated:
-                newStatus = .wrapperOutdated
             case .repairRequired(let message):
                 newStatus = .repairRequired(message)
             }
@@ -811,14 +809,12 @@ final class LauncherAppState: ObservableObject {
             markStep(.wrapper, as: .completed)
 
             markStep(.verify, as: .running)
-            let health = try await runBlocking { self.clipPatchHealthService.evaluate(targetVersion: app.version) }
+            let health = try await runBlocking { self.clipPatchHealthService.evaluate() }
             switch health {
             case .ready:
-                markStep(.verify, as: .completed, detail: "可执行且版本匹配")
+                markStep(.verify, as: .completed, detail: "可执行且结构完整")
             case .missing:
                 throw PatchServiceError.runtimeAssetMissing("wrapper 生成后仍然缺失")
-            case .outdated:
-                throw PatchServiceError.runtimeAssetMissing("wrapper 记录的版本与当前 CLI 不一致")
             case .repairRequired(let message):
                 throw PatchServiceError.rollbackFailed(message)
             }

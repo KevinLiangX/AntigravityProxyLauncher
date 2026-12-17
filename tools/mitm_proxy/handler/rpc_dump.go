@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"log"
 	"net/http"
@@ -27,6 +28,8 @@ const (
 	dumpMarkerName = "dump_rpc"
 	dumpDirName    = "rpc_dump"
 	maxDumpBytes   = 16 << 20
+	// 小于这个尺寸的响应一律视为截断/错误体，不覆盖已有快照。
+	minDumpBytes = 64
 )
 
 func antigravityConfigDir() string {
@@ -83,6 +86,16 @@ func dumpAuxRpcIfRequested(path string, resp *http.Response) {
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 	if err != nil {
 		log.Printf("[RpcDump] read failed for %s: %v", path, err)
+		return
+	}
+
+	// 客户端会不停取消这些辅助 RPC，取消后的响应体是截断的（实测 15 字节，
+	// 内容是半截 error JSON）。以前这种残体照样落盘，把上一次完整的快照覆盖掉——
+	// 排查时打开 dump 反而丢了唯一的有效样本。非 2xx、过小、或不是完整 JSON 的
+	// 响应一律跳过，保留已有快照。
+	if resp.StatusCode < 200 || resp.StatusCode > 299 || len(body) < minDumpBytes || !json.Valid(body) {
+		log.Printf("[RpcDump] skip %s: status %d, %d bytes, validJSON=%v (keeping previous snapshot)",
+			path, resp.StatusCode, len(body), json.Valid(body))
 		return
 	}
 
